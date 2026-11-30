@@ -1,0 +1,15 @@
+# Recordings and local settings (start from vestpy.example.toml).
+/data/
+/vestpy.toml
+
+# Local notes and tools.
+/docs/
+/research/
+/.claude/
+
+# Python: the project venv, builds and tool caches.
+.venv/
+dist/
+__pycache__/
+.pytest_cache/
+.ruff_cache/

@@ -1,0 +1,6 @@
+# Copy to vestpy.toml (git ignores it) and edit.
+
+# Where recordings go. Relative paths are taken from this file's folder.
+# Default: ~/.vestpy.
+# The VESTPY_DATA_PATH environment variable overrides it.
+data_path = "~/.vestpy"
