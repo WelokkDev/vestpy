@@ -19,7 +19,6 @@ import shutil
 import subprocess
 import sys
 import time
-import urllib.error
 from pathlib import Path
 
 from vestpy.cdp import DEBUG_PORT, list_targets
@@ -46,7 +45,7 @@ def chrome_command(port: int, url: str | None = None) -> list[str]:
 def _port_open(port: int) -> bool:
     try:
         list_targets(port)
-    except (urllib.error.URLError, OSError):
+    except OSError:
         return False
     return True
 

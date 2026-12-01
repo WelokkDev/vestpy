@@ -13,22 +13,17 @@ from typing import cast
 
 import pytest
 
-import vestpy.tap as tap_module
-from vestpy.cdp import Target
-from vestpy.drop import DropWriter, read_drop, summarize
-from vestpy.messages import UnexpectedShape, parse_depth, parse_prints, parse_ticker
-from vestpy.router import FrameRouter
+import vestpy.record.__main__ as cli
+import vestpy.record.tap as tap_module
+from vestpy.cdp import ORIGIN, Target
+from vestpy.fields import UnexpectedShape
+from vestpy.messages import parse_depth, parse_prints, parse_ticker
+from vestpy.record.__main__ import main
+from vestpy.record.drop import DropWriter, read_drop, summarize
+from vestpy.record.lock import AlreadyRecording, RecorderLock
+from vestpy.record.router import FrameRouter
+from vestpy.record.tap import Listener, TabListener, Tap, TapEvent, record
 from vestpy.session import ET, window
-from vestpy.tap import (
-    AlreadyRecording,
-    Listener,
-    RecorderLock,
-    TabListener,
-    Tap,
-    TapEvent,
-    main,
-    record,
-)
 
 NQ = "NDX-USD-PERP"
 T0 = 1_795_573_857_000
@@ -269,7 +264,7 @@ def test_listener_reports_frames_and_never_reloads_when_frames_flow() -> None:
 
     TabListener(PAGE, q, connect=lambda _u: session, clock=tick).run()
     assert [e.kind for e in _drain(q)] == ["attached", "frame", "socket_closed", "detached"]
-    assert session.sent == ["Network.enable", "Page.enable"]
+    assert session.sent == ["Page.enable", "Network.enable"]
 
 
 def test_listener_refreshes_a_silent_tab_exactly_once() -> None:
@@ -284,6 +279,67 @@ def test_listener_refreshes_a_silent_tab_exactly_once() -> None:
     TabListener(PAGE, q, connect=lambda _u: session, clock=tick, reload_after_s=10.0).run()
     assert session.sent.count("Page.reload") == 1
     assert [e.kind for e in _drain(q)] == ["attached", "reloaded", "detached"]
+
+
+def _navigated(url: str, **frame: str) -> dict[str, object]:
+    return {"method": "Page.frameNavigated", "params": {"frame": {"id": "f1", "url": url, **frame}}}
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://search.example/?q=private+words", "https://next.vestmarkets.com.evil.example/", "about:blank", ""],
+)
+def test_the_listener_stops_when_the_tab_leaves_vest_and_never_says_where_to(url: str) -> None:
+    session = FakeSession([_frame(PRINTS_MSG), _navigated(url), _frame(TICKER_MSG)])
+    q: queue.Queue[TapEvent] = queue.Queue()
+    TabListener(PAGE, q, connect=lambda _u: session).run()
+    events = _drain(q)
+    assert [e.kind for e in events] == ["attached", "frame", "detached"]
+    assert events[-1].data == "the tab left Vest"
+
+
+def test_the_listener_keeps_going_within_vest_and_when_only_a_frame_inside_moves() -> None:
+    session = FakeSession(
+        [_navigated(f"{ORIGIN}/portfolio"), _navigated("https://chart.example/", parentId="top"), _frame(PRINTS_MSG)]
+    )
+    q: queue.Queue[TapEvent] = queue.Queue()
+    TabListener(PAGE, q, connect=lambda _u: session).run()
+    assert [e.kind for e in _drain(q)] == ["attached", "frame", "detached"]
+
+
+def test_what_follows_the_question_mark_in_a_tabs_address_is_never_reported() -> None:
+    q: queue.Queue[TapEvent] = queue.Queue()
+    page = Target("t", f"{ORIGIN}/trade/NQ-PERP?code=secret", "", "ws://x")
+    TabListener(page, q, connect=lambda _u: FakeSession([])).run()
+    assert _drain(q)[0].data == f"{ORIGIN}/trade/NQ-PERP"
+
+
+def test_a_tab_that_comes_back_to_vest_is_listened_to_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tap_module, "DISCOVER_EVERY_S", 1.0)
+    started: list[str] = []
+
+    class Leaves:
+        def __init__(self, target: Target, out: queue.Queue[TapEvent]) -> None:
+            self.target, self.out = target, out
+
+        def start(self) -> None:
+            started.append(self.target.id)
+            self.out.put(TapEvent("detached", self.target.id, 1, "the tab left Vest"))
+
+        def stop(self) -> None:
+            pass
+
+    clock = [0.0]
+
+    def now() -> float:
+        clock[0] += 0.5
+        return clock[0]
+
+    w = DropWriter(tmp_path, [NQ], now_ms=T0, clock=now)
+    away = Target(PAGE.id, "https://search.example/", "", "ws://x")
+    seen = iter([[PAGE], [away], [away], [PAGE]])
+    Tap(w, [NQ], until_s=12.0, targets=lambda _p: next(seen, [away]), listener=Leaves, clock=now, log=lambda _t: None).run()
+    assert started == [PAGE.id, PAGE.id]
 
 
 class FakeListener:
@@ -316,9 +372,9 @@ def test_tap_writes_coverage_edges_into_the_drop_file(tmp_path: Path) -> None:
 
     w = DropWriter(tmp_path, [NQ], now_ms=T0, clock=now)
     tap = Tap(w, [NQ], until_s=7.0, targets=lambda _p: [PAGE], listener=factory, clock=now, log=lambda _t: None)
-    r = tap.run()
-    w.close(9999, r.stop_reason)
-    assert (r.coverage_sessions, r.stop_reason) == (1, "window_end")
+    reason = tap.run()
+    w.close(9999, reason)
+    assert reason == "window_end"
     assert _kinds(w.path) == ["start", "frame", "cover", "bbo", "cover", "end"]
     [(symbol, opened, _closed, reason)] = tap.coverage
     assert (symbol, opened) == (NQ, 1100) and reason.startswith("tab detached")
@@ -471,9 +527,9 @@ def test_coarser_book_alone_never_counts_as_receiving(tmp_path: Path) -> None:
 
     w = DropWriter(tmp_path, [NQ], now_ms=T0, clock=now)
     tap = Tap(w, [NQ], until_s=5.0, targets=lambda _p: [PAGE], listener=factory, clock=now, log=lambda _t: None)
-    r = tap.run()
+    tap.run()
     w.close(9999, "window_end")
-    assert r.coverage_sessions == 0
+    assert tap.coverage == []
     assert _kinds(w.path) == ["start", "end"]
 
 
@@ -584,7 +640,6 @@ def test_a_crash_closes_coverage_as_an_error(tmp_path: Path, monkeypatch: pytest
     tap = Tap(w, [NQ], until_s=60.0, targets=targets, listener=factory, clock=now, log=lambda _t: None)
     with pytest.raises(RuntimeError, match="boom"):
         tap.run()
-    assert tap.result.stop_reason == "error"
     assert [(symbol, reason) for symbol, _o, _c, reason in tap.coverage] == [(NQ, "error")]
 
 
@@ -605,7 +660,7 @@ class _Calls(list[tuple[datetime | None, datetime | None]]):
 @pytest.fixture
 def calls(monkeypatch: pytest.MonkeyPatch) -> _Calls:
     made = _Calls()
-    monkeypatch.setattr(tap_module, "record", made.record)
+    monkeypatch.setattr(cli, "record", made.record)
     return made
 
 

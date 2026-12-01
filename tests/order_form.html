@@ -1,0 +1,220 @@
+<!doctype html>
+<!--
+A local stand-in for Vest's order form, for test_vest_form.py. No network, no account.
+
+Test ids, roles, labels and aria attributes come from the 2026-12-01 page surveys.
+Lines marked GUESS were not in a survey.
+
+boot(settings) starts it. `set` changes a field and redraws, `delay` ms later if set.
+A test makes the page misbehave through `effects.<field>`, or by changing the page itself.
+`log` lists what would have reached Vest.
+-->
+<meta charset="utf-8">
+<title>replica</title>
+<style>
+  [role="tablist"], .row { display: flex; justify-content: space-between }
+  [role="dialog"], [role="listbox"] { position: fixed; top: 20px; left: 20px; background: white; z-index: 2; pointer-events: auto }
+  .overlay { position: fixed; inset: 0; background: #0008; z-index: 1 }
+  p { margin: 0 }
+</style>
+
+<section aria-label="Notifications alt+T" aria-live="polite" tabindex="-1"></section>
+<header></header>
+
+<!-- Same words and roles as the order form, outside it: nothing here may be picked up. -->
+<div role="tablist"><button role="tab" type="button" aria-selected="true" data-testid="activity-tab-order-book">Book</button></div>
+<button role="combobox" type="button">0.25</button><button role="combobox" type="button">USD</button>
+<button type="button">Notifications, 6 unread</button>
+
+<div id="account-bar">
+  <p><button type="button">Max. Drawdown Left</button>: $8.90</p>
+  <p>Leverage: 0x</p><p>Unr. PnL: +$0.00</p><p>In Positions: $0.00</p><p>In Orders: $0.00</p>
+</div>
+<div role="tablist">
+  <button role="tab" type="button" data-testid="account-tab-active-positions" data-field="tab" data-value="active-positions"></button>
+  <button role="tab" type="button" data-testid="account-tab-open-orders" data-field="tab" data-value="open-orders"></button>
+  <button role="tab" type="button" data-testid="account-tab-trade-history" data-field="tab" data-value="trade-history">Trade History</button>
+</div>
+<div role="tabpanel" id="panel"></div>
+
+<div data-slot="card" data-testid="order-form"><form>
+  <div role="tablist">
+    <button role="tab" type="button" data-testid="ordertype-tab-market" data-field="type" data-value="market">Market</button>
+    <button role="tab" type="button" data-testid="ordertype-tab-limit" data-field="type" data-value="limit">Limit</button>
+    <button role="tab" type="button" data-testid="ordertype-tab-scale" data-field="type" data-value="scale">Scale</button>
+  </div>
+  <div data-if="type != 'market'">Price <input data-testid="price-input" data-field="price" name="price" placeholder="0.00"><button type="button">MID</button></div>
+  <div>Leverage<button type="button" data-testid="leverage-button" aria-haspopup="dialog" onclick="openLeverage()"><span id="leverage"></span><svg width="8" height="8"></svg></button>
+    Trading Power<span data-testid="trading-power">$4.98K</span></div>
+  <div><button type="button">Amount</button>
+    <input data-testid="size-input" data-field="size" placeholder="0.00">
+    <button role="combobox" type="button" aria-expanded="false" data-testid="size-unit-select" data-field="unit"></button></div>
+  <div><input value="0">% <button type="button" data-testid="size-pct-25">25%</button> <button type="button" data-testid="size-pct-100">100%</button></div>
+  <div>
+    <span data-if="type != 'scale'"><button role="checkbox" type="button" data-testid="tpsl-toggle" data-field="exits"></button><label>TP/SL</label></span>
+    <button role="checkbox" type="button" data-testid="reduce-only-checkbox" data-field="reduceOnly"></button><label>Reduce Only</label>
+    TIF <button role="combobox" type="button" aria-expanded="false" data-testid="tif-select" data-field="tif"></button>
+  </div>
+  <div data-if="exits && type != 'scale'">
+    <div role="tablist">
+      <button role="tab" type="button" data-testid="tpsl-unit-price" data-field="exitsUnit" data-value="price">At Price</button>
+      <button role="tab" type="button" data-testid="tpsl-unit-usd" data-field="exitsUnit" data-value="usd">In $</button>
+      <button role="tab" type="button" data-testid="tpsl-unit-pct" data-field="exitsUnit" data-value="pct">In %</button>
+    </div>
+    <div>Take Profit<input data-testid="tpsl-input-tp" data-field="tp">$</div>
+    <div>Stop Loss<input data-testid="tpsl-input-sl" data-field="sl">$</div>
+    <div>Execute as limit order <button role="switch" type="button" data-testid="tpsl-limit-switch" data-field="asLimit"></button></div>
+  </div>
+  <div class="row" data-if="type == 'market'"><p>Est. Slippage</p><p>-</p></div>
+  <div class="row"><p>Fee</p><p>$0.00 / 0.0025%</p></div>
+  <div id="note"></div>
+  <div class="row"><button type="button">Order Value</button><p id="order-value"></p></div>
+  <div class="row"><p>Fail Price</p><p>Long N/A</p><p>Short N/A</p></div>
+  <div class="row" id="submits">
+    <button type="submit" aria-busy="false" data-testid="submit-long">Buy/Long</button>
+    <button type="submit" aria-busy="false" data-testid="submit-short">Sell/Short</button>
+  </div>
+</form></div>
+
+<button type="button">Account Value</button><span>$498.90</span>
+<button type="button">Leverage</button><span data-testid="account-leverage">0x</span>
+
+<script>
+  const MID = 27333.625
+  const OPTIONS = {
+    unit: () => ["USD", "NQ"], // GUESS: the survey shows USD chosen; "NQ" is how a position names its size
+    tif: () => (S.type == "market" ? ["IOC", "FOK"] : ["GTC", "IOC", "ALO"]), // GUESS, but for IOC on Market and GTC elsewhere
+  }
+  const S = {
+    type: "market", price: "27333.62", size: "", unit: "NQ", tif: "IOC", reduceOnly: false, leverage: 10,
+    exits: true, exitsUnit: "price", asLimit: false, tp: "", sl: "",
+    tab: "active-positions", positions: [], orders: [], orderValue: null, delay: 0,
+  }
+  const effects = { type: () => set({ tif: OPTIONS.tif()[0] }) } // GUESS: each order type starts on its own TIF
+  const log = []
+  const num = text => Number(text.replace(/[$,]/g, ""))
+  const later = (ms, f) => setTimeout(f, ms)
+  const $ = id => document.querySelector(`[data-testid="${id}"]`)
+  // Kept here so that the page still draws when a test removes or doubles a control.
+  const [positionsTab, ordersTab, reduceOnly] = ["account-tab-active-positions", "account-tab-open-orders", "reduce-only-checkbox"].map($)
+  const [panel, leverageText, orderValue, note] = ["panel", "leverage", "order-value", "note"].map(id => document.getElementById(id))
+
+  function set(change) {
+    const changed = Object.keys(change).filter(k => S[k] !== change[k])
+    Object.assign(S, change)
+    S.delay ? later(S.delay, render) : render()
+    for (const k of changed) effects[k]?.(S[k])
+  }
+
+  function render() {
+    for (const [block, at] of blocks) {
+      const on = new Function("S", `with (S) return ${block.dataset.if}`)(S)
+      if (on && !block.isConnected) at.after(block)
+      if (!on) block.remove()
+    }
+    for (const el of document.querySelectorAll("[data-field]")) {
+      const value = S[el.dataset.field], role = el.getAttribute("role")
+      if (role == "tab") el.setAttribute("aria-selected", value == el.dataset.value)
+      else if (role == "combobox") el.textContent = value
+      else if (role) el.setAttribute("aria-checked", value)
+      else if (el.value !== value) el.value = value
+    }
+    const label = (text, n) => (n ? `${text} (${n})` : text)
+    positionsTab.textContent = label("Active Positions", S.positions.length)
+    ordersTab.textContent = label("Open Orders", S.orders.length)
+    panel.innerHTML = {
+      "active-positions":
+        S.positions.map(id => `<p>NQ Long 10x <button type="button" aria-haspopup="dialog" data-testid="position-close-${id}" onclick="openClose('${id}')">Close</button>
+          <button type="button" aria-label="Expand" data-testid="position-expand-${id}">v</button></p>`).join("")
+        || "<h3>No positions yet</h3><p>You have no open positions. Start trading by placing an order.</p>",
+      // GUESS: no survey has the Open Orders panel, its empty text or its cancel buttons
+      "open-orders":
+        S.orders.map(id => `<p>NQ Limit <button type="button" data-testid="order-cancel-${id}" onclick="log.push('cancel ${id}')">Cancel</button></p>`).join("")
+        || "<h3>No open orders</h3>",
+    }[S.tab] ?? ""
+    leverageText.textContent = `${S.leverage}x`
+    const usd = num(S.size) * (S.unit == "USD" ? 1 : S.type == "limit" ? num(S.price) : MID)
+    orderValue.textContent = S.orderValue ??
+      "$" + usd.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    reduceOnly.disabled = !S.positions.length
+    for (const b of document.querySelectorAll("[type=submit]")) b.disabled = !(num(S.size) > 0)
+  }
+
+  function openDialog(title, ...content) {
+    const overlay = Object.assign(document.createElement("div"), { className: "overlay" })
+    const dialog = document.createElement("div")
+    dialog.setAttribute("role", "dialog")
+    dialog.append(Object.assign(document.createElement("h2"), { textContent: title }), ...content)
+    document.body.append(overlay, dialog)
+  }
+  const closeDialog = () => document.querySelectorAll("[role=dialog], .overlay").forEach(el => el.remove())
+  const button = (text, onclick) => Object.assign(document.createElement("button"), { type: "button", textContent: text, onclick })
+
+  // GUESS at the layout; the title and button names are as form.py expects them
+  function openLeverage() {
+    let chosen = S.leverage
+    const confirm = button(`Change to ${chosen}x`, () => confirmLeverage(chosen))
+    const choices = [10, 20, 30, 40, 50].map(n => button(`${n}x`, () => {
+      chosen = n
+      confirm.textContent = `Change to ${n}x`
+    }))
+    openDialog("Change Leverage", ...choices, confirm)
+  }
+  function confirmLeverage(n) {
+    log.push(`leverage ${n}`)
+    closeDialog()
+    set({ leverage: n })
+  }
+
+  // The survey says Close opens a dialog. GUESS: what is in it
+  function openClose(id) {
+    log.push(`close dialog ${id}`)
+    openDialog("Close Position", button("Confirm", () => log.push(`closed ${id}`)))
+  }
+
+  function openList(box) {
+    const list = document.createElement("div")
+    list.setAttribute("role", "listbox")
+    for (const text of OPTIONS[box.dataset.field]()) {
+      const option = Object.assign(document.createElement("div"), { textContent: text })
+      option.setAttribute("role", "option")
+      option.onclick = () => {
+        list.remove()
+        document.body.style.pointerEvents = ""
+        set({ [box.dataset.field]: text })
+      }
+      list.append(option)
+    }
+    document.body.append(list)
+    document.body.style.pointerEvents = "none" // radix: nothing else is clickable while a list is open
+  }
+
+  const blocks = [...document.querySelectorAll("[data-if]")].map(block => {
+    const at = document.createComment(block.dataset.if)
+    block.before(at)
+    return [block, at]
+  })
+
+  function boot(settings) {
+    Object.assign(S, settings)
+    for (const el of document.querySelectorAll("[data-field]")) {
+      const { field, value } = el.dataset, role = el.getAttribute("role")
+      if (role == "tab") el.onmousedown = () => set({ [field]: value }) // radix selects on mousedown
+      else if (role == "combobox") el.onpointerdown = () => openList(el) // radix opens on pointerdown
+      else if (role) el.onclick = () => set({ [field]: !S[field] })
+      else el.oninput = () => set({ [field]: el.value })
+    }
+    // A button inside a button, as on the page. A parser would split them.
+    const account = Object.assign(document.createElement("button"), { type: "button", innerHTML: "<span aria-hidden='true'>02</span> <span>Account 02</span> " })
+    account.dataset.testid = "account-selector-trigger"
+    const copy = button("", null)
+    copy.setAttribute("aria-label", "Copy")
+    account.append(copy, " Instant")
+    document.querySelector("header").append(account)
+    document.querySelector("form").onsubmit = e => {
+      e.preventDefault()
+      log.push(e.submitter?.dataset.testid ?? "submitted without a button")
+    }
+    render()
+  }
+</script>

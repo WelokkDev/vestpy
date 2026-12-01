@@ -4,18 +4,14 @@ One gzip JSON-lines file per tap run, under <root>/drop/<YYYY-MM-DD ET>/. Kept
 frames are stored exactly as received, best bid/ask lines carry Vest's decimal
 text, and coverage edges are lines too, so a file describes itself. It is
 flushed every 5 s, so a crash loses at most 5 s, and `read_drop` accepts a
-truncated tail.
-
-    python -m vestpy.drop [--day YYYY-MM-DD]   # what a day's drop files hold
+truncated tail. `python -m vestpy.record.show` prints what a day's files hold.
 """
 
 from __future__ import annotations
 
-import argparse
 import gzip
 import json
 import os
-import sys
 import time
 import zlib
 from collections import Counter
@@ -26,7 +22,6 @@ from pathlib import Path
 from typing import cast
 
 from vestpy.messages import TopOfBook
-from vestpy.paths import data_path
 from vestpy.session import ET
 
 VERSION = "tap.v1"
@@ -224,23 +219,3 @@ def print_summary(s: DropSummary) -> None:
             print(f"    covered {_clock_str(opened)}-{_clock_str(closed)}{span}: ended by {reason}")
         if not e.coverage:
             print("    never covered (no finest-step book received for it)")
-
-
-def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="python -m vestpy.drop", description=__doc__)
-    p.add_argument("--day", help="YYYY-MM-DD (ET); default today")
-    p.add_argument("--root", type=Path, default=None, help="recordings folder (default: the data path)")
-    args = p.parse_args(argv)
-    day = date.fromisoformat(args.day) if args.day else datetime.now(ET).date()
-    folder = drop_dir(args.root or data_path(), day)
-    files = sorted(folder.glob("tap-*.jsonl.gz")) if folder.exists() else []
-    if not files:
-        print(f"no drop files for {day} in {folder}")
-        return 0
-    for f in files:
-        print_summary(summarize(f))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

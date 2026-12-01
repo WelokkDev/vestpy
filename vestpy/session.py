@@ -1,4 +1,4 @@
-"""Eastern time: recording windows and timestamped logging."""
+"""Time: Eastern recording windows, milliseconds, timestamped logging."""
 
 from __future__ import annotations
 
@@ -22,6 +22,10 @@ def window(now: datetime, start: dtime, end: dtime) -> tuple[datetime, datetime]
         if now < closes:
             return datetime.combine(day, start, ET), closes
     return None
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
 
 
 def log(text: str) -> None:

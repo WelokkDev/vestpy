@@ -1,18 +1,25 @@
 """A minimal Chrome DevTools Protocol client: list tabs, attach, read events.
 
-Talks only to Chrome's local debugging port (127.0.0.1). Nothing here
-contacts Vest.
+Talks only to Chrome's local debugging port (127.0.0.1). Nothing here contacts Vest.
 """
 
 from __future__ import annotations
 
 import json
+import threading
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
 
 DEBUG_HOST = "127.0.0.1"
 DEBUG_PORT = 9222
+ORIGIN = "https://next.vestmarkets.com"
+DETACHED = ("Inspector.detached", "Inspector.targetCrashed")
+
+
+def on_vest(url: str) -> bool:
+    return url == ORIGIN or url.startswith(f"{ORIGIN}/")
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,3 +80,91 @@ def connect_session(ws_url: str) -> CdpSession:
     ws = ws_mod.create_connection(ws_url, timeout=10, suppress_origin=True)
     ws.settimeout(0.5)
     return _WsCdpSession(ws, ws_mod.WebSocketTimeoutException)
+
+
+def child(d: dict[str, object], key: str) -> dict[str, object]:
+    """The object under `key`, or an empty one."""
+    value = d.get(key)
+    return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+
+def params(message: dict[str, object]) -> dict[str, object]:
+    return child(message, "params")
+
+
+def received_text(message: dict[str, object]) -> tuple[str, str] | None:
+    """A text frame the page received: its socket's id, and its payload."""
+    if message.get("method") != "Network.webSocketFrameReceived":
+        return None
+    p = params(message)
+    response = child(p, "response")
+    payload = response.get("payloadData")
+    if response.get("opcode") != 1 or not isinstance(payload, str):
+        return None
+    return str(p.get("requestId", "")), payload
+
+
+def left_vest(message: dict[str, object]) -> bool:
+    """The tab itself, not a frame inside it, went to another site."""
+    frame = child(params(message), "frame")
+    return (
+        message.get("method") == "Page.frameNavigated"
+        and "parentId" not in frame
+        and not on_vest(str(frame.get("url", "")))
+    )
+
+
+class TabReader(threading.Thread):
+    """Reads one Vest tab's events on its own thread, until stopped or the tab closes or leaves Vest."""
+
+    commands: tuple[str, ...] = ("Page.enable", "Network.enable")
+
+    def __init__(self, target: Target, connect: Callable[[str], CdpSession] = connect_session) -> None:
+        super().__init__(daemon=True, name=f"vest-tab-{target.id[:8]}")
+        self.target = target
+        self._connect = connect
+        self._stopping = threading.Event()
+
+    def stop(self) -> None:
+        self._stopping.set()
+
+    def attached(self) -> None: ...
+
+    def received(self, message: dict[str, object]) -> None: ...
+
+    def idle(self, session: CdpSession) -> None:
+        """Nothing arrived for half a second."""
+
+    def ended(self, why: str) -> None: ...
+
+    def run(self) -> None:
+        why = "stopped"
+        try:
+            session = self._connect(self.target.ws_url)
+        except Exception as e:
+            self.ended(f"could not attach: {e}")
+            return
+        try:
+            for command in self.commands:
+                session.send(command)
+            self.attached()
+            while not self._stopping.is_set():
+                message = session.recv()
+                if message is None:
+                    self.idle(session)
+                elif message.get("method") in DETACHED:
+                    why = str(message.get("method"))
+                    break
+                elif left_vest(message):
+                    why = "the tab left Vest"  # never where to: that is none of our business
+                    break
+                else:
+                    self.received(message)
+        except Exception as e:
+            why = f"{type(e).__name__}: {e}"
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
+            self.ended(why)

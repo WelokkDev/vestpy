@@ -12,19 +12,15 @@ import json
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import cast
 
+from vestpy.fields import UnexpectedShape
 from vestpy.markets import MARKETS, require_known
-from vestpy.messages import TopOfBook, UnexpectedShape, parse_depth, parse_prints, parse_ticker
+from vestpy.messages import TopOfBook, parse_depth, parse_prints, parse_ticker
+from vestpy.record.drop import DropWriter
 
-BOOK_STEP = {symbol: m.book_step for symbol, m in MARKETS.items()}
 REMEMBER_PRINTS = 200_000
 REMEMBER_TICKERS = 10_000
-
-
-class DropSink(Protocol):
-    def frame(self, raw: str, recv_ms: int) -> None: ...
-    def bbo(self, top: TopOfBook, recv_ms: int, book: str | None) -> None: ...
 
 
 class _Recent:
@@ -61,7 +57,7 @@ class RouterCounts:
 class FrameRouter:
     def __init__(
         self,
-        drop: DropSink,
+        drop: DropWriter,
         symbols: set[str],
         log: Callable[[str], None] = print,
         on_data: Callable[[str, int], None] = lambda _symbol, _ms: None,
@@ -107,8 +103,8 @@ class FrameRouter:
             self._ticker(symbol, channel, msg, raw, recv_ms)
         elif kind == "depth" or kind.startswith("depth_"):
             # The page always subscribes the finest step, plus any coarser one picked on screen.
-            step = BOOK_STEP[symbol]
-            if kind != f"depth_{step}":
+            market = MARKETS[symbol]
+            if channel != market.book_channel:
                 self.counts.other_book_steps += 1
                 return symbol
             try:
@@ -120,7 +116,7 @@ class FrameRouter:
             # Only the finest book counts as coverage: tickers also arrive for markets that
             # aren't on screen. Called first, so coverage opens before anything it covers.
             self._on_data(symbol, recv_ms)
-            self._book(symbol, step, top, recv_ms)
+            self._book(symbol, market.book_step, top, recv_ms)
         else:
             self.counts.ignored += 1
             return None
