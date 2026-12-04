@@ -14,7 +14,8 @@ for a buy, the bid for a sell) everything is checked again and the form clicked.
 A resting limit's stop is checked as soon as it fills.
 
 Every method runs on the page's thread, since Playwright works only there, so any
-thread may call them. They wait for each other.
+thread may call them. They wait for each other. `health()` is the exception: it waits
+for nothing, so it answers even while a click hangs, and an event listener may call it.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from vestpy.trade.events import (
 )
 from vestpy.trade.feed import LiveFeed
 from vestpy.trade.form import OrderForm
+from vestpy.trade.health import Health, Reason, assess
 from vestpy.trade.page_thread import PageThread
 from vestpy.trade.rules import (
     Entry,
@@ -56,6 +58,11 @@ from vestpy.trade.rules import (
     watched,
     worst_loss,
 )
+
+# The slowest normal call waits on the feed this many times, each for up to `wait_s`: for an
+# entry's order, its fill and its stop, then, when Vest is slow to confirm, to cancel, to close
+# and to see no exit left. Health calls a page call stuck at twice that.
+SLOWEST_CALL_WAITS = 6
 
 
 class Rejected(Exception):
@@ -75,7 +82,7 @@ def _on_page[**P, R](method: Callable[Concatenate[Trader, P], R]) -> Callable[Co
     @functools.wraps(method)
     def on_page(self: Trader, *args: P.args, **kwargs: P.kwargs) -> R:
         _not_from_listener()
-        return self.page_thread.run(lambda: method(self, *args, **kwargs))
+        return self.page_thread.run(lambda: method(self, *args, **kwargs), doing=method.__name__)
 
     return on_page
 
@@ -106,11 +113,12 @@ class Trader:
         self.page_thread = page_thread
         self.halted: str | None = None
         self._numbers = itertools.count(1)
-        self._working: Ticket | None = None  # used only on the page's thread
+        self._working: Ticket | None = None  # set only on the page's thread; `health` reads it from any
         self._outcomes: dict[int, Ticket | Exception] = {}
         self._done = threading.Condition()
         self._left = False
         page_thread.idle = self._watch
+        page_thread.idle_doing = "the working entry"
 
     def _halt(self, why: str) -> NoReturn:
         self.halted = self.halted or why
@@ -633,3 +641,28 @@ class Trader:
             raise
         except Exception as e:
             self._halt(f"changing leverage failed ({type(e).__name__}: {e}); check the page")
+
+    # Health
+
+    def health(self) -> Health:
+        """Whether the trader could act right now, and if not, why: see `vestpy.trade.health`.
+
+        Reads values kept up to date for it, without a lock, so any thread may call it at any
+        moment, an event listener included.
+        """
+        vitals = self._feed.vitals()
+        stopped: list[Reason] = []
+        if self._left:
+            stopped.append(Reason("left", "the trader has left"))
+        if (halted := self.halted) is not None:
+            stopped.append(Reason("halted", f"halted: {halted}"))
+        if not self.page_thread.running():  # nothing else would show it: calls just fail
+            stopped.append(Reason("page_stopped", "the page's thread isn't running"))
+        return assess(
+            [*stopped, *vitals.reasons()],
+            working=self._working,
+            book_age_s=vitals.book_age_s,
+            account_quiet_s=vitals.account_quiet_s,
+            busy=self.page_thread.busy(),
+            busy_after_s=2 * SLOWEST_CALL_WAITS * self._wait_s,
+        )

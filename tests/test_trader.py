@@ -2,19 +2,37 @@
 
 from __future__ import annotations
 
-import json
 import os
 import signal
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from dataclasses import replace
 from decimal import Decimal
 from typing import Any, cast
 
 import pytest
+from rig import (
+    CLOSED,
+    FILLED,
+    LIMIT_PLACED,
+    LIMIT_RESTS,
+    LIMITS,
+    NOT_FILLED,
+    PLACED,
+    PRIVATE,
+    TAB,
+    Rig,
+    account_msg,
+    arm_stop,
+    book_msg,
+    exit_msg,
+    hear,
+    order_msg,
+    position_msg,
+    resting_rig,
+)
 
-from vestpy.cdp import Target
 from vestpy.fields import UnexpectedShape
 from vestpy.markets import GOLD, NQ
 from vestpy.messages import TopOfBook
@@ -22,214 +40,10 @@ from vestpy.trade import Entry, Halted, Limits, Refused, Rejected, Trader
 from vestpy.trade.account import AccountState, parse_account
 from vestpy.trade.events import Disarmed, Emitter, Event, OrderFilled, PositionClosed, reported
 from vestpy.trade.feed import LiveFeed
-from vestpy.trade.form import Fields, FormError, OrderForm
-from vestpy.trade.page_thread import PageThread
+from vestpy.trade.form import Fields, FormError
 from vestpy.trade.rules import reached
 
 D = Decimal
-TAB = Target("tab1", "https://next.vestmarkets.com/trade/NQ-PERP", "NQ", "ws://127.0.0.1:9222/x")
-LIMITS = Limits(account="Account 02 Instant", max_size=D("0.001"), max_loss=D("1"), max_leverage=10)
-PRIVATE = "3.1042"
-
-
-def _order(status: str, event: str, **kw: Any) -> dict[str, Any]:
-    return {
-        "order_id": "o1", "user_id": "u", "account_id": "acct", "position_id": "p1", "asset_id": 103,
-        "symbol": "NDX-USD-PERP", "order_type": "market", "side": "buy", "quantity": "0.0001",
-        "executed_quantity": "0", "collateral": "0", "price": "0", "leverage": "10", "time_in_force": "FOK",
-        "status": status, "created_at": 1, "updated_at": 1, "reduce_only": False, "fee": "0",
-        "position_order_type": "POSITION_ORDER_TYPE_OPEN", "event_type": f"ORDER_EVENT_TYPE_{event}", **kw,
-    }
-
-
-def _position(status: str, **kw: Any) -> dict[str, Any]:
-    return {
-        "position_id": "p1", "user_id": "u", "account_id": "acct", "account_type": 3, "symbol": "NDX-USD-PERP",
-        "side": "long", "event_type": "POSITION_EVENT_TYPE_OPENED", "quantity": "0.0001", "open_price": "27213.5",
-        "close_price": "0", "pnl": "0", "fee": "0", "funding": "0", "collateral": "0", "leverage": "10",
-        "status": status, "timestamp": 1, **kw,
-    }
-
-
-def _exit(event: str, kind: str = "stop_loss", trigger: str = "27100", **kw: Any) -> dict[str, Any]:
-    return {
-        "event": event, "id": f"x-{kind}", "account_id": "acct", "position_id": "p1", "symbol": "NDX-USD-PERP",
-        "kind": kind, "state": "active", "close_side": "sell", "size_mode": "full_position", "execution": "market",
-        "trigger_price": trigger, "revision": 1, **kw,
-    }
-
-
-def _account(seq: int, orders: Any = (), positions: Any = (), exits: Any = (), **kw: Any) -> dict[str, Any]:
-    data = {
-        "event_id": f"e{seq}", "account_id": "acct", "account_seq": str(seq), "occurred_at": seq,
-        "orders": list(orders), "positions": list(positions), "balances": [], "order_intents": list(exits),
-        "orders_collateral": "0", "positions_collateral": "0", **kw,
-    }
-    return {"channel": "account_state", "data": data, "tsMs": seq}
-
-
-PLACED = _account(4, [_order("pending", "PLACED")], [_position("waiting", quantity="0")],
-                  [_exit("CREATED"), _exit("CREATED", "take_profit", "27400")])
-FILLED = _account(6, [_order("filled", "FILLED", executed_quantity="0.0001", execution_price="27213.5", fee="0.000069")],
-                  [_position("opened")], [_exit("ACTIVATED"), _exit("ACTIVATED", "take_profit", "27400")],
-                  final_balance={"amount": "499.73"})
-CLOSED = _account(8, [_order("filled", "FILLED", order_id="o2", side="sell", executed_quantity="0.0001",
-                             execution_price="27188", position_order_type="POSITION_ORDER_TYPE_CLOSE",
-                             close_reason="user_requested")],
-                  [_position("closed", close_price="27188", close_reason="user_requested")],
-                  [_exit("CANCELED", reason="position_closed"), _exit("CANCELED", "take_profit", "27400")])
-NOT_FILLED = _account(6, [_order("cancelled", "CANCELLED")], [_position("closed", quantity="0")],
-                      [_exit("CANCELED"), _exit("CANCELED", "take_profit", "27400")])
-LIMIT_PLACED = _account(4, [_order("pending", "PLACED", order_type="limit", price="27000")], [], [_exit("CREATED", trigger="26900")])
-LIMIT_RESTS = _account(6, [_order("accepted", "UPDATED", order_type="limit", price="27000")])
-
-
-class FakeForm(OrderForm):
-    def __init__(self, feed: LiveFeed) -> None:
-        self.feed = feed
-        self.shown = "02 Account 02 Instant"
-        self.at = "/trade/NQ-PERP"
-        self.counts = {"active-positions": 0, "open-orders": 0}
-        self.money = (D("0"), D("0"))
-        self.left = D("8.90")
-        self.ids: list[str] = []
-        self.notice_error = False
-        self.lev = 10
-        self.dialog = False
-        self.enabled = True
-        self.account_after_fill = ""
-        self.tamper: Callable[[Fields], Fields] = lambda f: f
-        self.fields: Fields | None = None
-        self.did: list[str] = []
-        self.on_submit: list[dict[str, Any]] = []
-        self.on_close: list[dict[str, Any]] = []
-        self.on_cancel: list[dict[str, Any]] = []
-        self.submit_error: Exception | None = None
-        self.close_error: Exception | None = None
-        self.after_close: Callable[[], None] = lambda: None
-
-    def say(self, messages: list[dict[str, Any]]) -> None:
-        for i, m in enumerate(messages):  # arrives on the feed's thread, shortly after the click
-            threading.Timer(0.02 * (i + 1), _hear, (self.feed, m)).start()
-
-    def path(self) -> str:
-        return self.at
-
-    def account(self) -> str:
-        return self.shown
-
-    def count(self, tab: str) -> int:
-        return self.counts[tab]
-
-    def until(self, check: Callable[[], bool]) -> bool:
-        for _ in range(50):
-            if check():
-                return True
-            time.sleep(0.01)
-        return check()
-
-    def committed(self) -> tuple[D, D]:
-        return self.money
-
-    def drawdown_left(self) -> D:
-        return self.left
-
-    def position_ids(self) -> list[str]:
-        return self.ids
-
-    def notices(self) -> str:
-        if self.notice_error:
-            raise TimeoutError("page is busy")
-        return "page notice"
-
-    def dialog_open(self) -> bool:
-        return self.dialog
-
-    def fill(self, entry: Entry, unit: str) -> None:
-        self.did.append("fill")
-        value = entry.size * (entry.price or D("27213"))
-        blank = Fields("", None, "", None, "", False, self.lev, False, None, None, None, None, value)
-        self.fields = blank.expected(entry, unit)
-        self.shown = self.account_after_fill or self.shown
-
-    def read(self) -> Fields:
-        assert self.fields is not None
-        return self.tamper(self.fields)
-
-    def clear(self) -> None:
-        self.did.append("clear")
-
-    def can_submit(self, side: str) -> bool:
-        return self.enabled
-
-    def submit(self, side: str) -> None:
-        self.did.append(f"submit {side}")
-        if self.submit_error is not None:
-            raise self.submit_error
-        self.say(self.on_submit)
-
-    def leverage(self) -> int:
-        return self.lev
-
-    def set_leverage(self, value: int) -> None:
-        self.did.append(f"leverage {value}")
-        self.lev = value
-
-    def press_close(self, position_id: str, size: D | None = None) -> None:
-        self.did.append(f"close {position_id}")
-        if self.close_error is not None:
-            raise self.close_error
-        self.say(self.on_close)
-        self.after_close()
-
-    def press_cancel(self, order_id: str) -> None:
-        self.did.append(f"cancel {order_id}")
-        self.say(self.on_cancel)
-
-
-def _hear(feed: LiveFeed, payload: dict[str, Any], socket: str = PRIVATE) -> None:
-    feed.received({"method": "Network.webSocketFrameReceived",
-                 "params": {"requestId": socket, "response": {"opcode": 1, "payloadData": json.dumps(payload)}}})
-
-
-def _book(bid: str = "27212.5", ask: str = "27213.5") -> dict[str, Any]:
-    return {"channel": "NDX-USD-PERP@depth_0.25", "data": {"bids": [[bid, "2"]], "asks": [[ask, "2"]]}, "tsMs": 1}
-
-
-RIGS: list[Rig] = []
-
-
-@pytest.fixture(autouse=True)
-def stop_page_threads() -> Iterator[None]:
-    yield
-    while RIGS:
-        RIGS.pop().page.stop()
-
-
-class Rig:
-    def __init__(self, *, live: bool = True, limits: Limits = LIMITS, listener: Callable[[Event], None] | None = None) -> None:
-        RIGS.append(self)
-        self.now = 1000.0
-        self.page = PageThread()
-        self.page.start()
-        self.events: list[Event] = []
-        emit = Emitter(listener or self.events.append)
-        self.feed = LiveFeed(TAB, NQ, clock=lambda: self.now, emit=emit, on_change=self.page.wake)
-        self.feed.received({"method": "Network.webSocketCreated",
-                          "params": {"requestId": PRIVATE, "url": "wss://ws.hz.vestmarkets.com/ws/private"}})
-        _hear(self.feed, _book(), "53.1")
-        self.form = FakeForm(self.feed)
-        self.trader = Trader(self.form, self.feed, limits, NQ, page_thread=self.page, live=live, wait_s=0.3, emit=emit)
-
-    @property
-    def logs(self) -> list[str]:
-        return [str(e) for e in self.events]
-
-    def buy(self, size: str = "0.0001", sl: str = "27100", tp: str | None = "27400") -> Any:
-        return self.trader.market("buy", D(size), sl=D(sl), tp=None if tp is None else D(tp))
-
-    def submitted(self) -> int:
-        return sum(d.startswith("submit") for d in self.form.did)
 
 
 def test_a_market_entry_is_sent_once_and_confirmed_with_its_stop() -> None:
@@ -275,8 +89,8 @@ WRONG: list[tuple[Callable[[Rig], object], str]] = [
     (lambda r: setattr(r, "now", r.now + 60), "silent"),
     (lambda r: r.feed.received({"method": "Network.webSocketClosed", "params": {"requestId": PRIVATE}}), "closed"),
     (lambda r: r.feed.ended("gone"), "lost the tab"),
-    (lambda r: _hear(r.feed, {"channel": "account_state", "data": {}}), "can't read"),
-    (lambda r: _hear(r.feed, FILLED), "feed shows an open"),
+    (lambda r: hear(r.feed, {"channel": "account_state", "data": {}}), "can't read"),
+    (lambda r: hear(r.feed, FILLED), "feed shows an open"),
 ]
 
 
@@ -375,10 +189,10 @@ def _with(message: dict[str, Any], **data: Any) -> dict[str, Any]:
     "filled",
     [
         _with(FILLED, order_intents=[]),
-        _with(FILLED, order_intents=[_exit("ACTIVATED", trigger="27000"), _exit("ACTIVATED", "take_profit", "27400")]),
-        _with(FILLED, order_intents=[_exit("ACTIVATED")]),
-        _with(FILLED, order_intents=[_exit("ACTIVATED", execution="limit"), _exit("ACTIVATED", "take_profit", "27400")]),
-        _with(FILLED, orders=[_order("filled", "FILLED", executed_quantity="0.00005", execution_price="27213.5")]),
+        _with(FILLED, order_intents=[exit_msg("ACTIVATED", trigger="27000"), exit_msg("ACTIVATED", "take_profit", "27400")]),
+        _with(FILLED, order_intents=[exit_msg("ACTIVATED")]),
+        _with(FILLED, order_intents=[exit_msg("ACTIVATED", execution="limit"), exit_msg("ACTIVATED", "take_profit", "27400")]),
+        _with(FILLED, orders=[order_msg("filled", "FILLED", executed_quantity="0.00005", execution_price="27213.5")]),
     ],
     ids=["no exits", "wrong stop", "no target", "stop is a limit", "part filled"],
 )
@@ -396,7 +210,7 @@ def test_a_fill_without_its_confirmed_stop_is_closed_at_once(filled: dict[str, A
 
 def test_someone_elses_order_is_left_alone_and_halts() -> None:
     r = Rig()
-    r.form.on_submit = [_with(FILLED, orders=[_order("filled", "FILLED", quantity="0.0037", executed_quantity="0.0037")])]
+    r.form.on_submit = [_with(FILLED, orders=[order_msg("filled", "FILLED", quantity="0.0037", executed_quantity="0.0037")])]
     with pytest.raises(Halted, match="no such order"):
         r.buy()
     assert not any(d.startswith("close") for d in r.form.did)
@@ -405,7 +219,7 @@ def test_someone_elses_order_is_left_alone_and_halts() -> None:
 @pytest.mark.parametrize("status", ["accepted", "working", "partially_filled", "pending"])
 def test_an_order_in_a_state_we_do_not_know_is_cancelled_and_never_called_rejected(status: str) -> None:
     r = Rig()
-    r.form.on_submit = [PLACED, _account(6, [_order(status, "UPDATED")])]
+    r.form.on_submit = [PLACED, account_msg(6, [order_msg(status, "UPDATED")])]
     r.form.on_cancel = [NOT_FILLED]
     with pytest.raises(Halted):
         r.buy()
@@ -414,7 +228,7 @@ def test_an_order_in_a_state_we_do_not_know_is_cancelled_and_never_called_reject
 
 def test_a_part_filled_then_cancelled_entry_is_closed() -> None:
     r = Rig()
-    part = _account(6, [_order("cancelled", "CANCELLED", executed_quantity="0.00005")], [_position("opened")], [_exit("ACTIVATED")])
+    part = account_msg(6, [order_msg("cancelled", "CANCELLED", executed_quantity="0.00005")], [position_msg("opened")], [exit_msg("ACTIVATED")])
     r.form.on_submit, r.form.on_close = [PLACED, part], [CLOSED]
     with pytest.raises(Halted):
         r.buy()
@@ -423,7 +237,7 @@ def test_a_part_filled_then_cancelled_entry_is_closed() -> None:
 
 def test_a_fill_with_no_position_message_is_still_closed() -> None:
     r = Rig()
-    r.form.on_submit = [_account(6, [_order("filled", "FILLED", executed_quantity="0.0001")])]
+    r.form.on_submit = [account_msg(6, [order_msg("filled", "FILLED", executed_quantity="0.0001")])]
     r.form.on_close = [CLOSED]
     with pytest.raises(Halted):
         r.buy()
@@ -451,9 +265,9 @@ def test_an_emergency_close_that_fails_still_halts() -> None:
 
 def test_a_stop_that_fires_at_once_is_not_a_fault() -> None:
     r = Rig()
-    stopped = _account(8, [_order("filled", "FILLED", executed_quantity="0.0001")],
-                       [_position("closed", close_reason="stop_loss")],
-                       [_exit("COMPLETED"), _exit("CANCELED", "take_profit", "27400")])
+    stopped = account_msg(8, [order_msg("filled", "FILLED", executed_quantity="0.0001")],
+                       [position_msg("closed", close_reason="stop_loss")],
+                       [exit_msg("COMPLETED"), exit_msg("CANCELED", "take_profit", "27400")])
     r.form.on_submit = [PLACED, stopped]
     assert r.buy().position.status == "closed" and r.trader.halted is None
 
@@ -496,25 +310,19 @@ def test_flatten_halts_if_the_page_still_shows_something() -> None:
 def test_a_resting_limit_is_confirmed_and_cancelled() -> None:
     r = Rig()
     r.form.on_submit = [LIMIT_PLACED, LIMIT_RESTS]
-    r.form.on_cancel = [_account(8, [_order("cancelled", "CANCELLED", order_type="limit", price="27000")])]
+    r.form.on_cancel = [account_msg(8, [order_msg("cancelled", "CANCELLED", order_type="limit", price="27000")])]
     t = r.trader.limit("buy", D("0.0001"), D("27000"), sl=D("26900"))
     assert t.order is not None and t.order.status == "accepted"
     o = r.trader.cancel("o1")
     assert o is not None and o.status == "cancelled" and r.feed.state.open_orders() == []
 
 
-def _resting() -> Rig:
-    r = Rig()
-    r.form.on_submit = [LIMIT_PLACED, LIMIT_RESTS]
-    return r
-
-
-LIMIT_FILLED = _account(8, [_order("filled", "FILLED", order_type="limit", price="27000", executed_quantity="0.0001")],
-                        [_position("opened")], [_exit("ACTIVATED", trigger="26900")])
+LIMIT_FILLED = account_msg(8, [order_msg("filled", "FILLED", order_type="limit", price="27000", executed_quantity="0.0001")],
+                        [position_msg("opened")], [exit_msg("ACTIVATED", trigger="26900")])
 
 
 def test_a_limit_fill_is_confirmed_with_its_stop() -> None:
-    r = _resting()
+    r = resting_rig()
     t = r.trader.limit("buy", D("0.0001"), D("27000"), sl=D("26900"))
     assert r.trader.wait_filled(t, 0.05) is None
     r.form.say([LIMIT_FILLED])
@@ -523,17 +331,17 @@ def test_a_limit_fill_is_confirmed_with_its_stop() -> None:
 
 
 def test_a_limit_that_fills_without_its_stop_is_closed() -> None:
-    r = _resting()
+    r = resting_rig()
     t = r.trader.limit("buy", D("0.0001"), D("27000"), sl=D("26900"))
     r.form.on_close = [CLOSED]
-    r.form.say([_with(LIMIT_FILLED, order_intents=[_exit("CANCELED", trigger="26900")])])
+    r.form.say([_with(LIMIT_FILLED, order_intents=[exit_msg("CANCELED", trigger="26900")])])
     with pytest.raises(Halted):
         r.trader.wait_filled(t, 1)
     assert "close p1" in r.form.did
 
 
 def test_a_cancel_works_with_a_stale_book_and_closes_what_filled_first() -> None:
-    r = _resting()
+    r = resting_rig()
     t = r.trader.limit("buy", D("0.0001"), D("27000"), sl=D("26900"))
     r.now += 10
     r.form.on_cancel, r.form.on_close = [LIMIT_FILLED], [CLOSED]
@@ -557,7 +365,7 @@ def test_the_account_must_be_named_in_full(name: str) -> None:
 def test_a_resting_limit_without_a_stop_is_cancelled() -> None:
     r = Rig()
     r.form.on_submit = [_with(LIMIT_PLACED, order_intents=[]), LIMIT_RESTS]
-    r.form.on_cancel = [_account(8, [_order("cancelled", "CANCELLED", order_type="limit", price="27000")])]
+    r.form.on_cancel = [account_msg(8, [order_msg("cancelled", "CANCELLED", order_type="limit", price="27000")])]
     with pytest.raises(Halted, match="stop isn't confirmed"):
         r.trader.limit("buy", D("0.0001"), D("27000"), sl=D("26900"))
     assert "cancel o1" in r.form.did
@@ -565,10 +373,10 @@ def test_a_resting_limit_without_a_stop_is_cancelled() -> None:
 
 def test_an_order_in_a_status_vestpy_does_not_know_counts_as_open() -> None:
     r = Rig()
-    _hear(r.feed, _account(3, [_order("parked", "UPDATED", order_id="o7", order_type="limit", price="27000")]))
+    hear(r.feed, account_msg(3, [order_msg("parked", "UPDATED", order_id="o7", order_type="limit", price="27000")]))
     with pytest.raises(Refused, match="the account feed shows an open position or order"):
         r.buy()
-    r.form.on_cancel = [_account(5, [_order("cancelled", "CANCELLED", order_id="o7", order_type="limit", price="27000")])]
+    r.form.on_cancel = [account_msg(5, [order_msg("cancelled", "CANCELLED", order_id="o7", order_type="limit", price="27000")])]
     r.trader.flatten()
     assert r.form.did == ["cancel o7"] and r.trader.halted is None
 
@@ -586,7 +394,7 @@ def test_undoing_an_entry_does_not_report_its_own_deliberate_halt_as_a_failure()
 
 def test_a_stop_left_behind_after_a_close_halts() -> None:
     r = Rig()
-    r.form.on_submit, r.form.on_close = [PLACED, FILLED], [_with(CLOSED, order_intents=[_exit("CANCELED")])]
+    r.form.on_submit, r.form.on_close = [PLACED, FILLED], [_with(CLOSED, order_intents=[exit_msg("CANCELED")])]
     r.buy()
     with pytest.raises(Halted, match="still there"):
         r.trader.close("p1")
@@ -594,15 +402,15 @@ def test_a_stop_left_behind_after_a_close_halts() -> None:
 
 def test_a_message_for_another_account_breaks_the_feed() -> None:
     r = Rig()
-    _hear(r.feed, _account(2))
-    _hear(r.feed, _with(_account(4), account_id="other"))
+    hear(r.feed, account_msg(2))
+    hear(r.feed, _with(account_msg(4), account_id="other"))
     assert r.feed.problem() is not None and "different account" in (r.feed.problem() or "")
 
 
 @pytest.mark.parametrize("change", [{"quantity": "x"}, {"quantity": "NaN"}, {"quantity": 1}, {"side": None}])
 def test_an_account_message_that_does_not_fit_is_refused(change: dict[str, Any]) -> None:
     with pytest.raises(UnexpectedShape):
-        parse_account(_account(4, [{**_order("pending", "PLACED"), **change}]))
+        parse_account(account_msg(4, [{**order_msg("pending", "PLACED"), **change}]))
 
 
 def test_a_second_entry_waits_for_its_own_order_not_the_first_one() -> None:
@@ -611,10 +419,10 @@ def test_a_second_entry_waits_for_its_own_order_not_the_first_one() -> None:
     r.buy()
     r.trader.close("p1")
     r.form.on_submit = [
-        _account(10, [_order("filled", "FILLED", order_id="o3", position_id="p2", executed_quantity="0.0001")],
-                 [_position("opened", position_id="p2")],
-                 [_exit("ACTIVATED", position_id="p2", id="y1"),
-                  _exit("ACTIVATED", "take_profit", "27400", position_id="p2", id="y2")])
+        account_msg(10, [order_msg("filled", "FILLED", order_id="o3", position_id="p2", executed_quantity="0.0001")],
+                 [position_msg("opened", position_id="p2")],
+                 [exit_msg("ACTIVATED", position_id="p2", id="y1"),
+                  exit_msg("ACTIVATED", "take_profit", "27400", position_id="p2", id="y2")])
     ]
     assert r.buy().order.order_id == "o3"
 
@@ -625,18 +433,18 @@ def test_an_earlier_entrys_order_sent_again_is_not_taken_for_the_new_one() -> No
     r.buy()
     r.trader.close("p1")
     r.form.on_submit = [
-        _account(9, [_order("filled", "FILLED", executed_quantity="0.0001")]),  # o1 again, same side and size
-        _account(10, [_order("filled", "FILLED", order_id="o3", position_id="p2", executed_quantity="0.0001")],
-                 [_position("opened", position_id="p2")],
-                 [_exit("ACTIVATED", position_id="p2", id="y1"),
-                  _exit("ACTIVATED", "take_profit", "27400", position_id="p2", id="y2")]),
+        account_msg(9, [order_msg("filled", "FILLED", executed_quantity="0.0001")]),  # o1 again, same side and size
+        account_msg(10, [order_msg("filled", "FILLED", order_id="o3", position_id="p2", executed_quantity="0.0001")],
+                 [position_msg("opened", position_id="p2")],
+                 [exit_msg("ACTIVATED", position_id="p2", id="y1"),
+                  exit_msg("ACTIVATED", "take_profit", "27400", position_id="p2", id="y2")]),
     ]
     assert r.buy().order.order_id == "o3" and r.trader.halted is None
 
 
 def test_someone_elses_close_order_is_not_mistaken_for_the_entry() -> None:
     r = Rig()
-    r.form.on_submit = [_account(3, [_order("filled", "FILLED", order_id="o9", side="sell",
+    r.form.on_submit = [account_msg(3, [order_msg("filled", "FILLED", order_id="o9", side="sell",
                                             position_order_type="POSITION_ORDER_TYPE_CLOSE")]), PLACED, FILLED]
     assert r.buy().order.order_id == "o1"
 
@@ -668,7 +476,7 @@ def test_a_filled_entry_whose_stop_was_created_but_never_went_active_is_closed()
 
 
 def test_losing_the_feed_while_a_limit_rests_halts() -> None:
-    r = _resting()
+    r = resting_rig()
     t = r.trader.limit("buy", D("0.0001"), D("27000"), sl=D("26900"))
     r.feed.ended("gone")
     with pytest.raises(Halted, match="limit order is out there"):
@@ -676,7 +484,7 @@ def test_losing_the_feed_while_a_limit_rests_halts() -> None:
 
 
 def test_an_error_after_a_limit_fills_halts(monkeypatch: pytest.MonkeyPatch) -> None:
-    r = _resting()
+    r = resting_rig()
     t = r.trader.limit("buy", D("0.0001"), D("27000"), sl=D("26900"))
     r.form.on_close = [CLOSED]
     r.form.say([LIMIT_FILLED])
@@ -691,7 +499,7 @@ def test_an_error_after_a_limit_fills_halts(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_nothing_is_cancelled_on_another_account() -> None:
-    r = _resting()
+    r = resting_rig()
     r.trader.limit("buy", D("0.0001"), D("27000"), sl=D("26900"))
     r.form.shown = "01 Account 01 Primary"
     with pytest.raises(Halted, match="Account 01"):
@@ -746,11 +554,7 @@ def test_the_feed_breaks_when_its_tab_leaves_vest() -> None:
 
 # Stop entries
 
-AT_TRIGGER = _book("27219.5", "27220")  # a buy stop at 27220 fires on this ask
-
-
-def _stop(r: Rig, trigger: str = "27220", sl: str = "27100", tp: str | None = "27400") -> Any:
-    return r.trader.stop("buy", D("0.0001"), D(trigger), sl=D(sl), tp=None if tp is None else D(tp))
+AT_TRIGGER = book_msg("27219.5", "27220")  # a buy stop at 27220 fires on this ask
 
 
 def _kinds(r: Rig, *names: str) -> list[str]:
@@ -771,11 +575,11 @@ def test_a_stop_fires_on_the_price_it_could_trade_at(side: Any, bid: str, ask: s
 def test_a_stop_entry_fills_the_form_then_waits_and_is_sent_at_its_trigger() -> None:
     r = Rig()
     r.form.on_submit = [PLACED, FILLED]
-    t = _stop(r)
+    t = arm_stop(r)
     assert t.order is None and r.form.did == ["fill"]
-    _hear(r.feed, _book("27219", "27219.75"), "53.1")
+    hear(r.feed, book_msg("27219", "27219.75"), "53.1")
     assert r.trader.wait_filled(t, 0.2) is None and r.submitted() == 0
-    _hear(r.feed, AT_TRIGGER, "53.1")
+    hear(r.feed, AT_TRIGGER, "53.1")
     got = r.trader.wait_filled(t, 2)
     assert got is not None and got.order is not None and got.order.status == "filled"
     assert r.form.did == ["fill", "submit buy"]
@@ -785,11 +589,11 @@ def test_a_stop_entry_fills_the_form_then_waits_and_is_sent_at_its_trigger() -> 
 def test_a_stop_entry_never_fires_on_prices_it_cannot_trust() -> None:
     r = Rig()
     r.form.on_submit = [PLACED, FILLED]
-    t = _stop(r)
+    t = arm_stop(r)
     r.now += 60  # the account socket has been silent
-    _hear(r.feed, AT_TRIGGER, "53.1")
+    hear(r.feed, AT_TRIGGER, "53.1")
     assert r.trader.wait_filled(t, 0.2) is None and r.submitted() == 0
-    _hear(r.feed, _account(2))  # it speaks again, and the price is still there
+    hear(r.feed, account_msg(2))  # it speaks again, and the price is still there
     assert r.trader.wait_filled(t, 2) is not None and r.submitted() == 1
 
 
@@ -821,17 +625,17 @@ def test_a_stop_limit_whose_limit_is_short_of_its_trigger_is_refused() -> None:
 
 
 def _capped(status: str, event: str, seq: int, **kw: Any) -> dict[str, Any]:
-    return _account(seq, [_order(status, event, order_type="limit", price="27220.5", time_in_force="GTC", **kw)])
+    return account_msg(seq, [order_msg(status, event, order_type="limit", price="27220.5", time_in_force="GTC", **kw)])
 
 
 def test_a_stop_limit_sends_a_limit_that_may_rest_and_is_confirmed_when_it_fills() -> None:
     r = Rig()
-    r.form.on_submit = [_with(_capped("pending", "PLACED", 4), order_intents=[_exit("CREATED")]), _capped("accepted", "UPDATED", 6)]
+    r.form.on_submit = [_with(_capped("pending", "PLACED", 4), order_intents=[exit_msg("CREATED")]), _capped("accepted", "UPDATED", 6)]
     t = r.trader.stop_limit("buy", D("0.0001"), D("27220"), D("27220.5"), sl=D("27100"))
-    _hear(r.feed, AT_TRIGGER, "53.1")
+    hear(r.feed, AT_TRIGGER, "53.1")
     assert r.trader.wait_filled(t, 0.5) is None and r.submitted() == 1
     r.form.say([_with(_capped("filled", "FILLED", 8, executed_quantity="0.0001", execution_price="27220.25"),
-                      positions=[_position("opened")], order_intents=[_exit("ACTIVATED")])])
+                      positions=[position_msg("opened")], order_intents=[exit_msg("ACTIVATED")])])
     got = r.trader.wait_filled(t, 2)
     assert got is not None and got.order is not None and got.order.fill_price == D("27220.25")
     assert _kinds(r, "Confirmed") == ["Confirmed", "Confirmed"]  # resting with its stop waiting, then filled
@@ -839,8 +643,8 @@ def test_a_stop_limit_sends_a_limit_that_may_rest_and_is_confirmed_when_it_fills
 
 def test_a_dry_run_stop_entry_triggers_and_sends_nothing() -> None:
     r = Rig(live=False)
-    t = _stop(r)
-    _hear(r.feed, AT_TRIGGER, "53.1")
+    t = arm_stop(r)
+    hear(r.feed, AT_TRIGGER, "53.1")
     got = r.trader.wait_filled(t, 2)
     assert got is not None and got.order is None and r.form.did == ["fill", "clear"]
     assert any("dry run, not sent" in line for line in r.logs)
@@ -864,9 +668,9 @@ def test_a_stop_entry_is_checked_again_at_its_trigger_and_dropped_if_anything_is
     change: Callable[[Rig], object], why: str
 ) -> None:
     r = Rig()
-    t = _stop(r)
+    t = arm_stop(r)
     change(r)
-    _hear(r.feed, AT_TRIGGER, "53.1")
+    hear(r.feed, AT_TRIGGER, "53.1")
     with pytest.raises(Refused, match=why):
         r.trader.wait_filled(t, 2)
     assert r.submitted() == 0 and r.form.did[-1] == "clear" and r.trader.halted is None
@@ -875,19 +679,19 @@ def test_a_stop_entry_is_checked_again_at_its_trigger_and_dropped_if_anything_is
 
 def test_a_waiting_stop_entry_can_be_moved_and_fires_with_its_new_levels() -> None:
     r = Rig()
-    exits = [_exit("ACTIVATED", trigger="27150"), _exit("ACTIVATED", "take_profit", "27450")]
+    exits = [exit_msg("ACTIVATED", trigger="27150"), exit_msg("ACTIVATED", "take_profit", "27450")]
     r.form.on_submit = [PLACED, _with(FILLED, order_intents=exits)]
-    t = _stop(r)
+    t = arm_stop(r)
     moved = r.trader.move(t, sl=D("27150"), tp=D("27450"))
     assert moved.number == t.number and r.form.did == ["fill", "fill"]
-    _hear(r.feed, AT_TRIGGER, "53.1")
+    hear(r.feed, AT_TRIGGER, "53.1")
     got = r.trader.wait_filled(t, 2)
     assert got is not None and got.entry.sl == D("27150") and got.entry.tp == D("27450")
 
 
 def test_moving_to_levels_that_break_a_rule_keeps_the_old_ones() -> None:
     r = Rig()
-    t = _stop(r)
+    t = arm_stop(r)
     with pytest.raises(Refused, match="wrong side"):
         r.trader.move(t, sl=D("27300"))
     assert r.form.did == ["fill"]
@@ -896,14 +700,14 @@ def test_moving_to_levels_that_break_a_rule_keeps_the_old_ones() -> None:
 
 def test_dropping_a_waiting_stop_entry_clears_the_form_and_ends_the_wait() -> None:
     r = Rig()
-    t = _stop(r)
+    t = arm_stop(r)
     r.trader.drop(t)
     assert r.form.did == ["fill", "clear"]
     with pytest.raises(Refused, match="disarmed"):
         r.trader.wait_filled(t, 1)
     with pytest.raises(Refused, match="isn't working"):
         r.trader.drop(t)
-    _hear(r.feed, AT_TRIGGER, "53.1")
+    hear(r.feed, AT_TRIGGER, "53.1")
     time.sleep(0.2)
     assert r.submitted() == 0
 
@@ -919,7 +723,7 @@ STARTS: list[Callable[[Trader], object]] = [
 @pytest.mark.parametrize("start", STARTS, ids=["market", "limit", "stop", "leverage"])
 def test_nothing_else_starts_while_an_entry_is_working(start: Callable[[Trader], object]) -> None:
     r = Rig()
-    _stop(r)
+    arm_stop(r)
     with pytest.raises(Refused, match="already working"):
         start(r.trader)
     assert r.form.did == ["fill"]
@@ -927,7 +731,7 @@ def test_nothing_else_starts_while_an_entry_is_working(start: Callable[[Trader],
 
 def test_a_waiting_stop_entry_is_dropped_when_the_feed_breaks() -> None:
     r = Rig()
-    t = _stop(r)
+    t = arm_stop(r)
     r.feed.ended("gone")
     with pytest.raises(Refused, match="lost the tab"):
         r.trader.wait_filled(t, 2)
@@ -937,7 +741,7 @@ def test_a_waiting_stop_entry_is_dropped_when_the_feed_breaks() -> None:
 @pytest.mark.parametrize("leave", ["flatten", "leave"])
 def test_flattening_or_leaving_drops_a_waiting_stop_entry(leave: str) -> None:
     r = Rig()
-    t = _stop(r)
+    t = arm_stop(r)
     getattr(r.trader, leave)()
     assert r.form.did == ["fill", "clear"]
     with pytest.raises(Refused, match="disarmed"):
@@ -946,13 +750,13 @@ def test_flattening_or_leaving_drops_a_waiting_stop_entry(leave: str) -> None:
 
 def test_an_error_while_watching_halts_and_clears_the_form(monkeypatch: pytest.MonkeyPatch) -> None:
     r = Rig()
-    t = _stop(r)
+    t = arm_stop(r)
 
     def boom(*_a: object) -> bool:
         raise RuntimeError("boom")
 
     monkeypatch.setattr("vestpy.trade.trader.reached", boom)
-    _hear(r.feed, AT_TRIGGER, "53.1")
+    hear(r.feed, AT_TRIGGER, "53.1")
     with pytest.raises(Halted, match="boom"):
         r.trader.wait_filled(t, 2)
     assert r.form.did == ["fill", "clear"] and r.submitted() == 0
@@ -961,8 +765,8 @@ def test_an_error_while_watching_halts_and_clears_the_form(monkeypatch: pytest.M
 def test_a_click_refused_at_the_trigger_sends_nothing_and_does_not_halt() -> None:
     r = Rig()
     r.form.submit_error = FormError("the page won't accept the order")
-    t = _stop(r)
-    _hear(r.feed, AT_TRIGGER, "53.1")
+    t = arm_stop(r)
+    hear(r.feed, AT_TRIGGER, "53.1")
     with pytest.raises(Refused, match="won't accept"):
         r.trader.wait_filled(t, 2)
     assert r.trader.halted is None and r.form.did[-1] == "clear"
@@ -970,8 +774,8 @@ def test_a_click_refused_at_the_trigger_sends_nothing_and_does_not_halt() -> Non
 
 def test_no_answer_after_a_stop_entry_is_clicked_halts() -> None:
     r = Rig()
-    t = _stop(r)
-    _hear(r.feed, AT_TRIGGER, "53.1")
+    t = arm_stop(r)
+    hear(r.feed, AT_TRIGGER, "53.1")
     with pytest.raises(Halted, match="no such order appeared"):
         r.trader.wait_filled(t, 2)
     assert r.submitted() == 1
@@ -999,7 +803,7 @@ def test_an_entry_that_never_filled_ends_without_a_closed_position() -> None:
 
 
 def test_a_stop_hit_is_a_closed_position_with_its_reason() -> None:
-    stopped = _account(8, [], [_position("closed", close_price="27100", close_reason="stop_loss")])
+    stopped = account_msg(8, [], [position_msg("closed", close_price="27100", close_reason="stop_loss")])
     closed = _reported(FILLED, stopped)[-1]
     assert isinstance(closed, PositionClosed) and closed.position.close_reason == "stop_loss"
 
@@ -1030,7 +834,7 @@ def test_a_listener_may_not_call_the_trader_and_a_broken_one_is_survived(capsys:
 
 def test_disarmed_says_why() -> None:
     r = Rig()
-    t = _stop(r)
+    t = arm_stop(r)
     r.trader.drop(t)
     assert [str(e) for e in r.events if isinstance(e, Disarmed)] == [f"disarmed (dropped): {t}"]
 
@@ -1059,17 +863,17 @@ def test_an_entry_whose_caller_gave_up_is_never_clicked(monkeypatch: pytest.Monk
 
 
 def test_after_leaving_nothing_new_starts_and_waits_end() -> None:
-    r = _resting()
+    r = resting_rig()
     t = r.trader.limit("buy", D("0.0001"), D("27000"), sl=D("26900"))
     r.trader.leave()
     with pytest.raises(Refused, match="has left"):
-        _stop(r)
+        arm_stop(r)
     with pytest.raises(RuntimeError, match="left before"):
         r.trader.wait_filled(t, 5)
 
 
 def test_a_silent_account_socket_while_a_limit_rests_halts() -> None:
-    r = _resting()
+    r = resting_rig()
     t = r.trader.limit("buy", D("0.0001"), D("27000"), sl=D("26900"))
     r.now += 60
     with pytest.raises(Halted, match="silent"):
@@ -1077,9 +881,9 @@ def test_a_silent_account_socket_while_a_limit_rests_halts() -> None:
 
 
 def test_a_resting_limit_that_blips_out_of_accepted_is_still_watched() -> None:
-    r = _resting()
+    r = resting_rig()
     t = r.trader.limit("buy", D("0.0001"), D("27000"), sl=D("26900"))
-    r.form.say([_account(7, [_order("pending", "UPDATED", order_type="limit", price="27000")])])
+    r.form.say([account_msg(7, [order_msg("pending", "UPDATED", order_type="limit", price="27000")])])
     time.sleep(0.1)
     r.form.say([LIMIT_RESTS])
     assert r.trader.wait_filled(t, 0.5) is None
@@ -1098,8 +902,8 @@ def test_vest_events_are_heard_before_anyone_can_read_the_change() -> None:
             read_meanwhile.append(read.wait(0.1))
 
     r = Rig(listener=listener)
-    _hear(r.feed, PLACED)
-    _hear(r.feed, FILLED)
+    hear(r.feed, PLACED)
+    hear(r.feed, FILLED)
     assert read_meanwhile == [False]  # so the trader can't act on a fill before the listener hears it
 
 
@@ -1109,20 +913,20 @@ def test_a_trigger_reached_while_the_form_fills_fires_instead_of_being_refused(m
     fill = r.form.fill
 
     def fill_as_the_price_moves(entry: Entry, unit: str) -> None:
-        _hear(r.feed, AT_TRIGGER, "53.1")
+        hear(r.feed, AT_TRIGGER, "53.1")
         fill(entry, unit)
 
     monkeypatch.setattr(r.form, "fill", fill_as_the_price_moves)
-    t = _stop(r)
+    t = arm_stop(r)
     assert r.trader.wait_filled(t, 2) is not None and r.submitted() == 1
 
 
 def test_dropping_a_triggered_stop_limit_that_rests_cancels_its_order() -> None:
     r = Rig()
-    r.form.on_submit = [_with(_capped("pending", "PLACED", 4), order_intents=[_exit("CREATED")]), _capped("accepted", "UPDATED", 6)]
+    r.form.on_submit = [_with(_capped("pending", "PLACED", 4), order_intents=[exit_msg("CREATED")]), _capped("accepted", "UPDATED", 6)]
     r.form.on_cancel = [_capped("cancelled", "CANCELLED", 8)]
     t = r.trader.stop_limit("buy", D("0.0001"), D("27220"), D("27220.5"), sl=D("27100"))
-    _hear(r.feed, AT_TRIGGER, "53.1")
+    hear(r.feed, AT_TRIGGER, "53.1")
     assert r.trader.wait_filled(t, 0.5) is None
     r.trader.drop(t)
     with pytest.raises(Rejected, match="cancelled"):

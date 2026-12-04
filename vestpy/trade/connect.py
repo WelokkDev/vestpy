@@ -11,6 +11,7 @@ from vestpy.markets import NQ, Market
 from vestpy.trade.events import Connected, Emitter, Event, Note, print_event
 from vestpy.trade.feed import LiveFeed
 from vestpy.trade.form import OrderForm
+from vestpy.trade.health_watch import HealthWatch
 from vestpy.trade.page_thread import PageThread
 from vestpy.trade.rules import Limits, Refused, trading
 from vestpy.trade.trader import Trader
@@ -51,7 +52,8 @@ def connect(
 ) -> Generator[Trader]:
     """Attach to your own logged-in tab and refresh it once.
 
-    `on_event` hears every event, on vestpy's threads: see `vestpy.trade.events`.
+    `on_event` hears every event, on vestpy's threads: see `vestpy.trade.events`. That
+    includes HealthChanged, from a watch on `trader.health()`: see `vestpy.trade.health_watch`.
     Leaving drops a stop entry that is still waiting, and closes nothing.
     """
     emit = Emitter(on_event)
@@ -68,9 +70,12 @@ def connect(
         page_thread.run(form.wait_loaded)
         trader = Trader(form, feed, limits, market, page_thread=page_thread, live=live, emit=emit)
         emit(Connected(page_thread.run(form.account), live))
+        watch = HealthWatch(trader.health, emit)
+        watch.start()
         try:
             yield trader
         finally:
+            watch.stop()  # leaving on purpose isn't news
             try:
                 trader.leave()
             except Exception as e:  # don't hide why the caller is leaving

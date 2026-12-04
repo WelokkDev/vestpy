@@ -2,12 +2,15 @@
 
 Pass a listener to `connect(on_event=...)`; the default prints each event. It is
 called on vestpy's own threads, one event at a time, and the trader waits for it:
-keep it quick, never let it block (a full queue), and never call the trader from it.
-Put the event on a queue and act on it from your own thread.
+keep it quick, never let it block (a full queue), and never call the trader from it,
+except `health()`. Put the event on a queue and act on it from your own thread.
 
 Vest's events cover the whole account, the user's own clicks included. A stop or
 target hit is a `PositionClosed` whose `position.closed_by_exit` is true; its
 `close_reason` says which (`STOP_LOSS` or `TAKE_PROFIT` in `vestpy.trade.account`).
+
+`HealthChanged` says when `Trader.health()` changes state or reasons: see
+`vestpy.trade.health_watch`.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from dataclasses import dataclass, field
 
 from vestpy.session import log, now_ms
 from vestpy.trade.account import AccountState, AccountUpdate, Order, Position
+from vestpy.trade.health import Health
 from vestpy.trade.rules import Ticket
 
 
@@ -107,6 +111,18 @@ class Note(Event):
         return self.text
 
 
+@dataclass(frozen=True, slots=True)
+class HealthChanged(Event):
+    """`Trader.health()` changed state, or the reasons for it. A waiting reason is told only once
+    it has lasted a few seconds, so this can say less than `Trader.health()` does at the same
+    moment: see `vestpy.trade.health_watch`."""
+
+    health: Health
+
+    def __str__(self) -> str:
+        return f"health: {self.health}"
+
+
 # What Vest reports
 
 
@@ -189,7 +205,18 @@ class Emitter:
         self._lock = threading.Lock()
 
     def __call__(self, event: Event) -> None:
+        self.emit_if(lambda: event)
+
+    def emit_if(self, make: Callable[[], Event | None]) -> None:
+        """Make an event in its turn, and hand it over unless there is nothing to tell.
+
+        It is made under the listener's lock, so what it says is ordered with every other
+        event. `make` must take no other lock: the feed holds its own while it hands one over.
+        """
         with self._lock:
+            event = make()
+            if event is None:
+                return
             _inside.listening = True
             try:
                 self._listener(event)

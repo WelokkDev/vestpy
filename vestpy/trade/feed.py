@@ -8,6 +8,9 @@ be trusted afterwards (socket closed, tab gone, a message that doesn't parse) se
 Each change Vest reports goes to `emit` as an event, on this feed's thread, before
 anyone can read the change, so nothing acts on it before the listener hears it.
 `on_change` is called after every update, so the trader can look again.
+
+`vitals()` says how the feed is doing without taking its lock, so `Trader.health()`
+can answer from any thread, even while the feed holds the lock to hand out an event.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import cast
 
 from vestpy.cdp import CdpSession, TabReader, Target, connect_session, params, received_text
@@ -24,10 +28,36 @@ from vestpy.markets import Market
 from vestpy.messages import TopOfBook, parse_depth
 from vestpy.trade.account import CHANNEL, AccountState, parse_account
 from vestpy.trade.events import Event, reported
+from vestpy.trade.health import Code, Reason
 
 PRIVATE_PATH = "/ws/private"
 QUIET_AFTER_S = 45.0  # the page pings the private socket every 30 s
 BOOK_MAX_AGE_S = 2.0
+ACCOUNT: frozenset[Code] = frozenset({"feed_broken", "no_account", "account_quiet"})
+
+
+@dataclass(frozen=True, slots=True)
+class Vitals:
+    """How the feed is doing. The ages are None until there is something to measure."""
+
+    broken: str | None
+    book_age_s: float | None  # since the last bid/ask
+    account_quiet_s: float | None  # since the account socket last spoke (or opened)
+
+    def reasons(self) -> list[Reason]:
+        """Why the feed can't be trusted right now, worst first; empty when it can."""
+        found: list[Reason] = []
+        if self.broken is not None:
+            found.append(Reason("feed_broken", self.broken))
+        if self.account_quiet_s is None:
+            found.append(Reason("no_account", "the account socket hasn't opened yet"))
+        elif self.account_quiet_s > QUIET_AFTER_S:
+            found.append(Reason("account_quiet", f"the account socket has been silent for {self.account_quiet_s:.0f} s"))
+        if self.book_age_s is None:
+            found.append(Reason("no_book", "no bid/ask yet"))
+        elif self.book_age_s > BOOK_MAX_AGE_S:
+            found.append(Reason("book_stale", f"the bid/ask is {self.book_age_s:.1f} s old"))
+        return found
 
 
 class LiveFeed(TabReader):
@@ -49,34 +79,32 @@ class LiveFeed(TabReader):
         self._on_change = on_change
         self._market = market
         self._private: str | None = None
-        self._private_at = 0.0
-        self._book_at = 0.0
+        self._private_at: float | None = None  # set when the account socket opens
+        self._book_at: float | None = None  # set with the first bid/ask
         self._changed = threading.Condition()
         self.state = AccountState()
         self.book: TopOfBook | None = None
         self.broken: str | None = None
 
+    def vitals(self) -> Vitals:
+        """How the feed is doing, read without the lock: each value is one attribute, written whole."""
+        broken, book_at, account_at = self.broken, self._book_at, self._private_at
+        now = self._clock()
+        return Vitals(
+            broken=broken,
+            book_age_s=None if book_at is None else now - book_at,
+            account_quiet_s=None if account_at is None else now - account_at,
+        )
+
     def problem(self) -> str | None:
         """Why the feed can't be trusted right now, or None."""
-        with self._changed:
-            if (problem := self.account_problem()) is not None:
-                return problem
-            if self.book is None:
-                return "no bid/ask yet"
-            if (age := self._clock() - self._book_at) > BOOK_MAX_AGE_S:
-                return f"the bid/ask is {age:.1f} s old"
-            return None
+        found = self.vitals().reasons()
+        return found[0].words if found else None
 
     def account_problem(self) -> str | None:
         """Why the account's messages can't be trusted right now, or None."""
-        with self._changed:
-            if self.broken is not None:
-                return self.broken
-            if self._private is None:
-                return "the account socket hasn't opened yet"
-            if (silent := self._clock() - self._private_at) > QUIET_AFTER_S:
-                return f"the account socket has been silent for {silent:.0f} s"
-            return None
+        found = [r for r in self.vitals().reasons() if r.code in ACCOUNT]
+        return found[0].words if found else None
 
     def look[T](self, at: Callable[[], T]) -> T:
         """Read several things without one changing underneath."""

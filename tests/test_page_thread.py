@@ -96,3 +96,93 @@ def test_stop_finishes_the_queued_jobs_then_takes_no_more() -> None:
     assert sorted(results) == ["first", "second"]  # the two callers may wake in either order
     with pytest.raises(RuntimeError, match="isn't running"):
         thread.run(lambda: 1)
+
+
+def test_it_says_what_it_is_on_and_for_how_long() -> None:
+    now = [100.0]
+    thread = PageThread(every_s=60, clock=lambda: now[0])
+    thread.start()
+    started, release = threading.Event(), threading.Event()
+
+    def job() -> None:
+        started.set()
+        release.wait(2)
+
+    caller = threading.Thread(target=lambda: thread.run(job, doing="closing"))
+    try:
+        assert thread.busy() is None
+        caller.start()
+        assert started.wait(2)
+        now[0] += 7
+        assert thread.busy() == ("closing", 7)
+    finally:
+        release.set()
+        caller.join(2)
+        thread.stop()
+    assert thread.busy() is None
+
+
+def test_its_idle_step_is_named_too() -> None:
+    thread = PageThread(every_s=60, clock=lambda: 0.0)
+    thread.idle_doing = "the working entry"
+    seen: list[tuple[str, float] | None] = []
+    looked = threading.Event()
+
+    def idle() -> None:
+        seen.append(thread.busy())
+        looked.set()
+
+    thread.idle = idle
+    thread.start()
+    try:
+        thread.wake()
+        assert looked.wait(2)
+    finally:
+        thread.stop()
+    assert seen[0] == ("the working entry", 0)
+
+
+def test_it_says_whether_it_still_takes_jobs() -> None:
+    thread = PageThread()
+    assert not thread.running()  # not started
+    thread.start()
+    assert thread.running()
+    thread.stop()
+    assert not thread.running()
+
+
+class _Fatal(BaseException):
+    """Gets past the idle step's `except Exception`: one way the thread could die."""
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_a_call_queued_as_the_thread_dies_fails_instead_of_waiting_forever() -> None:
+    thread = PageThread(every_s=60)
+    in_idle, release = threading.Event(), threading.Event()
+
+    def idle() -> None:
+        in_idle.set()
+        release.wait(2)
+        raise _Fatal("gone")
+
+    thread.idle = idle
+    thread.start()
+    thread.wake()
+    assert in_idle.wait(2)
+    failed: list[str] = []
+
+    def call() -> None:
+        try:
+            thread.run(lambda: 1)
+        except RuntimeError as e:
+            failed.append(str(e))
+
+    caller = threading.Thread(target=call, daemon=True)
+    caller.start()
+    time.sleep(0.1)  # the call is queued behind the idle step
+    release.set()
+    caller.join(2)
+    assert not caller.is_alive() and failed == ["the page thread stopped before running this call"]
+    thread.stop()  # waits until it has finished dying, so pytest hears why during this test
+    with pytest.raises(RuntimeError, match="isn't running"):
+        thread.run(lambda: 2)
