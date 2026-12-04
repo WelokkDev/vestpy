@@ -4,6 +4,10 @@ Sends nothing to Vest, apart from refreshing the tab once at the start: that is 
 we see the private socket open, so we can tell later if it dies. Anything that can't
 be trusted afterwards (socket closed, tab gone, a message that doesn't parse) sets
 `broken`, and it stays set.
+
+Each change Vest reports goes to `emit` as an event, on this feed's thread, before
+anyone can read the change, so nothing acts on it before the listener hears it.
+`on_change` is called after every update, so the trader can look again.
 """
 
 from __future__ import annotations
@@ -18,7 +22,8 @@ from vestpy.cdp import CdpSession, TabReader, Target, connect_session, params, r
 from vestpy.fields import UnexpectedShape
 from vestpy.markets import Market
 from vestpy.messages import TopOfBook, parse_depth
-from vestpy.trade.account import CHANNEL, AccountState, AccountUpdate, parse_account
+from vestpy.trade.account import CHANNEL, AccountState, parse_account
+from vestpy.trade.events import Event, reported
 
 PRIVATE_PATH = "/ws/private"
 QUIET_AFTER_S = 45.0  # the page pings the private socket every 30 s
@@ -35,33 +40,42 @@ class LiveFeed(TabReader):
         *,
         connect: Callable[[str], CdpSession] = connect_session,
         clock: Callable[[], float] = time.monotonic,
+        emit: Callable[[Event], None] = lambda _e: None,
+        on_change: Callable[[], None] = lambda: None,
     ) -> None:
         super().__init__(target, connect)
         self._clock = clock
+        self._emit = emit
+        self._on_change = on_change
         self._market = market
         self._private: str | None = None
         self._private_at = 0.0
         self._book_at = 0.0
         self._changed = threading.Condition()
         self.state = AccountState()
-        self.updates: list[AccountUpdate] = []
         self.book: TopOfBook | None = None
         self.broken: str | None = None
 
     def problem(self) -> str | None:
         """Why the feed can't be trusted right now, or None."""
         with self._changed:
-            now = self._clock()
+            if (problem := self.account_problem()) is not None:
+                return problem
+            if self.book is None:
+                return "no bid/ask yet"
+            if (age := self._clock() - self._book_at) > BOOK_MAX_AGE_S:
+                return f"the bid/ask is {age:.1f} s old"
+            return None
+
+    def account_problem(self) -> str | None:
+        """Why the account's messages can't be trusted right now, or None."""
+        with self._changed:
             if self.broken is not None:
                 return self.broken
             if self._private is None:
                 return "the account socket hasn't opened yet"
-            if now - self._private_at > QUIET_AFTER_S:
-                return f"the account socket has been silent for {now - self._private_at:.0f} s"
-            if self.book is None:
-                return "no bid/ask yet"
-            if now - self._book_at > BOOK_MAX_AGE_S:
-                return f"the bid/ask is {now - self._book_at:.1f} s old"
+            if (silent := self._clock() - self._private_at) > QUIET_AFTER_S:
+                return f"the account socket has been silent for {silent:.0f} s"
             return None
 
     def look[T](self, at: Callable[[], T]) -> T:
@@ -82,6 +96,7 @@ class LiveFeed(TabReader):
         with self._changed:
             self.broken = self.broken or why
             self._changed.notify_all()
+        self._on_change()
 
     def received(self, message: dict[str, object]) -> None:
         method, p = message.get("method"), params(message)
@@ -119,14 +134,18 @@ class LiveFeed(TabReader):
             if channel == CHANNEL:
                 update = parse_account(msg)
                 with self._changed:
+                    events = reported(self.state, update)
                     self.state.apply(update)
-                    self.updates.append(update)
+                    for event in events:
+                        self._emit(event)
                     self._changed.notify_all()
+                self._on_change()
             elif channel == self._market.book_channel:
                 top = parse_depth(self._market.symbol, msg)
                 if top is not None:
                     with self._changed:
                         self.book, self._book_at = top, self._clock()
                         self._changed.notify_all()
+                    self._on_change()
         except UnexpectedShape as e:
             self._break(f"can't read a {channel} message ({e})")

@@ -59,6 +59,8 @@ Vest's page sends prints only while its **Trades** tab is open, so leave it open
 - Placing orders needs you logged in, so use that window for nothing else and log
   out afterwards. Nothing is sent without `live=True`, every entry carries a stop,
   and anything unexplained halts it. It can still lose money.
+- Vest has no stop entries, so vestpy holds them and clicks at the trigger. Until
+  then nothing is on Vest: if your program or Chrome stops, the entry is missed.
 
 ## Development
 

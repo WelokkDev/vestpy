@@ -5,6 +5,7 @@ Slow, so it only runs when asked for: uv run pytest -m browser
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -117,7 +118,7 @@ BAD_STARTS: dict[str, dict[str, Any]] = {
 }  # fmt: skip
 
 
-# --- fill and read
+# Fill and read
 
 
 @ORDERS
@@ -211,7 +212,7 @@ def test_read_is_a_snapshot_and_order_value_can_lag_the_size(show: Open) -> None
     assert vest.form.read().order_value == D("341.67")
 
 
-# --- controls that are missing, doubled or don't take
+# Controls that are missing, doubled or don't take
 
 REMOVE = "(id => $(id).remove())"
 DOUBLE = "(id => $(id).after($(id).cloneNode(true)))"
@@ -395,7 +396,7 @@ def test_read_refuses_a_checkbox_that_does_not_say_if_it_is_on(show: Open, contr
         vest.form.read()
 
 
-# --- a page that updates a moment after the click or the keystroke
+# A page that updates a moment after the click or the keystroke
 
 
 @ORDERS
@@ -457,7 +458,7 @@ def test_retrying_a_slow_checkbox_never_ends_the_wrong_way_unnoticed(show: Open)
         return
 
 
-# --- submit
+# Submit
 
 
 @pytest.mark.parametrize(("side", "button"), [("buy", "submit-long"), ("sell", "submit-short")])
@@ -560,7 +561,7 @@ def test_a_button_replaced_while_it_is_pressed_is_not_clicked_twice(show: Open) 
     assert len(vest.log()) <= 1
 
 
-# --- leverage
+# Leverage
 
 
 @pytest.mark.parametrize("value", LEVERAGES)
@@ -607,7 +608,7 @@ def test_set_leverage_waits_for_a_slow_page(show: Open) -> None:
     vest.form.set_leverage(20)
 
 
-# --- the rest of the page
+# The rest of the page
 
 
 @pytest.mark.parametrize("n", [0, 1, 2, 12])
@@ -669,16 +670,46 @@ def test_dialog_open_sees_an_alert_dialog(show: Open) -> None:
     assert vest.form.dialog_open()
 
 
-# --- close and cancel
+# Close and cancel
 
 
 @pytest.mark.parametrize("tab", ["active-positions", "open-orders", "trade-history"])
-def test_press_close_presses_only_the_named_position(show: Open, tab: str) -> None:
-    """The replica asks to confirm, as the page may (aria-haspopup). On 2026-12-01 it closed at once."""
+@pytest.mark.parametrize("size", [None, D("0.0001")])
+def test_press_close_closes_all_of_the_named_position_through_its_dialog(show: Open, tab: str, size: D | None) -> None:
     vest = show(positions=[A, B, f"{A}-2"], orders=[A], tab=tab)
-    vest.form.press_close(A)
+    vest.form.press_close(A, size)
+    vest.settle()
+    assert vest.log() == [f"close dialog {A}", f"closed {A}"]
+    assert not vest.form.dialog_open()
+
+
+IN_DIALOG = "document.querySelector('[data-testid=close-dialog] [data-testid={}]')"
+NOT_ALL: list[tuple[str, D | None, str]] = [
+    (IN_DIALOG.format("ordertype-tab-market") + ".setAttribute('aria-selected', 'false')", None, "isn't set to Market"),
+    ("document.querySelector('[data-testid=close-dialog] [role=slider]').setAttribute('aria-valuenow', '50')", None, "50%"),
+    ("", D("0.0002"), "not all of the position"),
+    (IN_DIALOG.format("close-submit") + ".disabled = true", None, "reaching the dialog's close button"),
+    (IN_DIALOG.format("close-submit") + ".remove()", None, "expected one 'close-submit' in the close dialog, found 0"),
+]
+
+
+@pytest.mark.parametrize(("change", "size", "why"), NOT_ALL)
+def test_press_close_refuses_a_dialog_that_would_not_close_all_of_it(show: Open, change: str, size: D | None, why: str) -> None:
+    vest = show(positions=[A])
+    vest.js(f"const open = openClose; openClose = id => {{ open(id); {change} }}")
+    with pytest.raises(FormError, match=re.escape(why)):
+        vest.form.press_close(A, size)
+    vest.settle()
     assert vest.log() == [f"close dialog {A}"]
-    assert vest.form.dialog_open()
+    assert not vest.form.dialog_open()
+
+
+def test_press_close_refuses_when_no_dialog_opens(show: Open) -> None:
+    vest = show(positions=[A])
+    vest.js("openClose = id => log.push(`close dialog ${id}`)")
+    with pytest.raises(FormError, match="expected one 'close-dialog' on the page, found 0"):
+        vest.form.press_close(A)
+    assert vest.log() == [f"close dialog {A}"]
 
 
 def test_press_close_refuses_a_position_that_is_not_there(show: Open) -> None:
@@ -715,14 +746,14 @@ def test_press_cancel_waits_for_the_orders_to_appear(show: Open) -> None:
 
 def test_press_cancel_refuses_when_there_are_no_orders(show: Open) -> None:
     vest = show()
-    with pytest.raises(FormError, match="expected one cancel button for this order, found 0"):
+    with pytest.raises(FormError, match=f"expected one 'order-cancel-{A}' on the page, found 0"):
         vest.form.press_cancel(A)
 
 
 @pytest.mark.parametrize("others", [[B], []])
 def test_press_cancel_refuses_an_order_that_is_not_there(show: Open, others: list[str]) -> None:
     vest = show(orders=others)
-    vest.js("effects.tab = () => { panel.innerHTML = panel.innerHTML.replace('No open orders', 'No orders yet') }")
+    vest.js("effects.tab = () => { panel.innerHTML = panel.innerHTML.replace('No open orders yet', 'Nothing here') }")
     with pytest.raises(FormError):
         vest.form.press_cancel(A)
     assert vest.log() == []
@@ -744,7 +775,7 @@ def test_press_cancel_never_presses_another_order(show: Open, wanted: str) -> No
     assert vest.log() == []
 
 
-# --- number
+# Number
 
 
 @pytest.mark.parametrize(
@@ -770,7 +801,7 @@ def test_number_refuses_a_number_written_another_way(text: str) -> None:
         number(text)
 
 
-# --- the account bar
+# The account bar
 
 
 def _bar(vest: Replica, text: str, becomes: str) -> None:

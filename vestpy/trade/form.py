@@ -7,7 +7,8 @@ at the end, because the page remembers the last order's settings. Only `submit`,
 FormError always means nothing was sent. Any other error from those four means the
 click may have gone through.
 
-Controls were mapped on 2026-12-01; a Vest release can move them.
+Controls were mapped on 2026-12-01, and the Open Orders panel and leverage dialog
+on 2026-12-03; a Vest release can move them.
 """
 
 from __future__ import annotations
@@ -54,7 +55,7 @@ class Fields:
     def expected(self, entry: Entry, unit: str) -> Fields:
         """How this form should read for `entry`; its leverage and order value are left as they are."""
         return Fields(
-            order_type=entry.kind,
+            order_type=entry.order_type,
             size=entry.size,
             unit=unit,
             price=entry.price,
@@ -97,7 +98,7 @@ class OrderForm:
         self._settle_ms = settle_ms
         page.set_default_timeout(patience_ms)
 
-    # -- finding and waiting --------------------------------------------------
+    # Finding and waiting
 
     def _until(self, check: Callable[[], bool]) -> bool:
         for _ in range(self._patience_ms // 25):
@@ -105,6 +106,10 @@ class OrderForm:
                 return True
             self._page.wait_for_timeout(25)
         return check()
+
+    def until(self, check: Callable[[], bool]) -> bool:
+        """Whether `check` comes true within the form's patience."""
+        return self._until(check)
 
     def _one(self, test_id: str) -> Locator:
         found = self._page.get_by_test_id(test_id)
@@ -144,7 +149,7 @@ class OrderForm:
             raise FormError(f"{start!r} shows no amount")
         return value
 
-    # -- what the page shows --------------------------------------------------
+    # What the page shows
 
     def wait_loaded(self, timeout_ms: int = 20_000) -> None:
         """Wait until the account's figures are in: until then the page can look flat."""
@@ -199,7 +204,7 @@ class OrderForm:
             raise FormError(f"leverage shows {text!r}")
         return int(m.group(1))
 
-    # -- filling --------------------------------------------------------------
+    # Filling
 
     def _type(self, test_id: str, value: Decimal | None) -> None:
         with _page_errors(f"typing into {test_id}"):
@@ -231,7 +236,8 @@ class OrderForm:
             raise FormError(f"{test_id} shows {self._text(test_id)!r}, not {option!r}")
 
     def fill(self, entry: Entry, unit: str) -> None:
-        self._tab(f"ordertype-tab-{entry.kind}")
+        """Fill in the order Vest gets: a stop entry's trigger stays with the trader."""
+        self._tab(f"ordertype-tab-{entry.order_type}")
         self._choose("size-unit-select", unit)
         self._choose("tif-select", entry.tif)
         if self._flag("reduce-only-checkbox", "aria-checked"):
@@ -285,7 +291,7 @@ class OrderForm:
     def clear(self) -> None:
         self._type("size-input", None)
 
-    # -- acting ---------------------------------------------------------------
+    # Acting
 
     def _submit_button(self, side: str) -> Locator:
         if side not in ("buy", "sell"):
@@ -321,17 +327,46 @@ class OrderForm:
         if not self._until(lambda: not dialog.is_visible() and self.leverage() == value):
             raise RuntimeError(f"leverage shows {self.leverage()}x after asking for {value}x; check the page")
 
-    def press_close(self, position_id: str) -> None:
-        """Closes at market on the click. (If Vest asks to confirm, the caller sees a pop-up and no close.)"""
+    def press_close(self, position_id: str, size: Decimal | None = None) -> None:
+        """Close all of a position at market. Close on its row opens a dialog set to a market
+        close of all of it (seen 2026-12-03); anything else is refused before its Close button."""
         self._tab("account-tab-active-positions")
-        self._one(f"position-close-{position_id}").click(no_wait_after=True)
+        self._click(self._one(f"position-close-{position_id}"), "opening the close dialog")
+        dialog = self._one("close-dialog")
+        try:
+            submit = self._close_all(dialog, size)
+            with _page_errors("reaching the dialog's close button"):
+                submit.click(trial=True, timeout=200)
+        except Exception:
+            self._page.keyboard.press("Escape")
+            raise
+        submit.click(timeout=200, no_wait_after=True)
+
+    def _close_all(self, dialog: Locator, size: Decimal | None) -> Locator:
+        """The dialog's Close button, once the dialog reads as a market close of all of the position."""
+
+        def inside(test_id: str) -> Locator:
+            found = dialog.get_by_test_id(test_id)
+            if not self._until(lambda: found.count() == 1):
+                raise FormError(f"expected one {test_id!r} in the close dialog, found {found.count()}")
+            return found
+
+        slider = dialog.get_by_role("slider")
+        with _page_errors("reading the close dialog"):
+            market = inside("ordertype-tab-market").get_attribute("aria-selected")
+            amount = number(inside("size-input").input_value())
+            share = slider.get_attribute("aria-valuenow") if slider.count() == 1 else None
+            submit = inside("close-submit")
+            label = " ".join(submit.inner_text().split())
+        if market != "true":
+            raise FormError("the close dialog isn't set to Market")
+        if share != "100" or (size is not None and amount != size):
+            raise FormError(f"the close dialog reads {label!r} ({share}%), not all of the position")
+        return submit
 
     def press_cancel(self, order_id: str) -> None:
-        """Not yet seen on the page: clicks only a single button naming both cancel and this order."""
+        """Cancels on the click, with no pop-up (seen 2026-12-03)."""
         if UUID.fullmatch(order_id) is None:
             raise FormError(f"not an order id: {order_id!r}")
         self._tab("account-tab-open-orders")
-        found = self._page.locator(f'button[data-testid*="cancel"][data-testid$="-{order_id}"]')
-        if not self._until(lambda: found.count() == 1):
-            raise FormError(f"expected one cancel button for this order, found {found.count()}")
-        found.click(no_wait_after=True)
+        self._one(f"order-cancel-{order_id}").click(no_wait_after=True)

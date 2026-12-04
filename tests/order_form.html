@@ -2,7 +2,7 @@
 <!--
 A local stand-in for Vest's order form, for test_vest_form.py. No network, no account.
 
-Test ids, roles, labels and aria attributes come from the 2026-12-01 page surveys.
+Test ids, roles, labels and aria attributes come from the 2026-12-01 and 2026-12-03 page surveys.
 Lines marked GUESS were not in a survey.
 
 boot(settings) starts it. `set` changes a field and redraws, `delay` ms later if set.
@@ -127,10 +127,9 @@ A test makes the page misbehave through `effects.<field>`, or by changing the pa
         S.positions.map(id => `<p>NQ Long 10x <button type="button" aria-haspopup="dialog" data-testid="position-close-${id}" onclick="openClose('${id}')">Close</button>
           <button type="button" aria-label="Expand" data-testid="position-expand-${id}">v</button></p>`).join("")
         || "<h3>No positions yet</h3><p>You have no open positions. Start trading by placing an order.</p>",
-      // GUESS: no survey has the Open Orders panel, its empty text or its cancel buttons
-      "open-orders":
-        S.orders.map(id => `<p>NQ Limit <button type="button" data-testid="order-cancel-${id}" onclick="log.push('cancel ${id}')">Cancel</button></p>`).join("")
-        || "<h3>No open orders</h3>",
+      "open-orders": // a table on the page, one row per order
+        S.orders.map(id => `<p>NQ Long 10x Limit Buy <button type="button" data-testid="order-cancel-${id}" onclick="log.push('cancel ${id}')">Cancel</button></p>`).join("")
+        || "<h3>No open orders yet</h3>",
     }[S.tab] ?? ""
     leverageText.textContent = `${S.leverage}x`
     const usd = num(S.size) * (S.unit == "USD" ? 1 : S.type == "limit" ? num(S.price) : MID)
@@ -146,17 +145,21 @@ A test makes the page misbehave through `effects.<field>`, or by changing the pa
     dialog.setAttribute("role", "dialog")
     dialog.append(Object.assign(document.createElement("h2"), { textContent: title }), ...content)
     document.body.append(overlay, dialog)
+    return dialog
   }
   const closeDialog = () => document.querySelectorAll("[role=dialog], .overlay").forEach(el => el.remove())
   const button = (text, onclick) => Object.assign(document.createElement("button"), { type: "button", textContent: text, onclick })
 
-  // GUESS at the layout; the title and button names are as form.py expects them
+  // The page also has a 1x-50x slider. Confirm stays disabled until another leverage is chosen
   function openLeverage() {
     let chosen = S.leverage
     const confirm = button(`Change to ${chosen}x`, () => confirmLeverage(chosen))
+    confirm.dataset.testid = "leverage-confirm"
+    confirm.disabled = true
     const choices = [10, 20, 30, 40, 50].map(n => button(`${n}x`, () => {
       chosen = n
       confirm.textContent = `Change to ${n}x`
+      confirm.disabled = n == S.leverage
     }))
     openDialog("Change Leverage", ...choices, confirm)
   }
@@ -166,11 +169,26 @@ A test makes the page misbehave through `effects.<field>`, or by changing the pa
     set({ leverage: n })
   }
 
-  // The survey says Close opens a dialog. GUESS: what is in it
+  // As on the page: a market close of all of the position, until someone changes it.
+  // Its test ids repeat the order form's.
   function openClose(id) {
     log.push(`close dialog ${id}`)
-    openDialog("Close Position", button("Confirm", () => log.push(`closed ${id}`)))
+    const body = document.createElement("div")
+    body.innerHTML = `<div role="tablist">
+        <button role="tab" type="button" aria-selected="true" data-testid="ordertype-tab-market">Market</button>
+        <button role="tab" type="button" aria-selected="false" data-testid="ordertype-tab-limit">Limit</button></div>
+      <input data-testid="size-input" value="0.0001"><button role="combobox" type="button" data-testid="size-unit-select">NQ</button>
+      <span role="slider" aria-valuenow="100"></span> TIF <button role="combobox" type="button" data-testid="tif-select">FOK</button>
+      <button type="submit" data-testid="close-submit">Close 0.0001 NQ</button>`
+    body.querySelector("[data-testid=close-submit]").onclick = () => {
+      log.push(`closed ${id}`)
+      closeDialog()
+      set({ positions: S.positions.filter(p => p != id) })
+    }
+    body.append(button("Close", closeDialog))
+    openDialog("Close NQ Position", body).dataset.testid = "close-dialog"
   }
+  document.addEventListener("keydown", e => e.key == "Escape" && closeDialog())
 
   function openList(box) {
     const list = document.createElement("div")

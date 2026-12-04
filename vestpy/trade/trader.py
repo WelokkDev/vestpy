@@ -5,29 +5,57 @@ it. When live it clicks once, never retries, and believes only the account feed.
 Anything it can't explain halts it, and a halted trader can only cancel and close.
 
 Every entry carries a stop loss, sent in the same order. If Vest fills an entry
-without confirming that stop, the position is closed at once. A resting limit's
-stop is only checked on its fill by `wait_filled`.
+without confirming that stop, the position is closed at once.
+
+One entry works at a time, and only from flat: a stop entry waiting for its
+trigger, or a limit resting on Vest. The trader watches it between calls. A stop
+entry fills the form when it is armed; once the price reaches its trigger (the ask
+for a buy, the bid for a sell) everything is checked again and the form clicked.
+A resting limit's stop is checked as soon as it fills.
+
+Every method runs on the page's thread, since Playwright works only there, so any
+thread may call them. They wait for each other.
 """
 
 from __future__ import annotations
 
+import functools
+import itertools
+import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from decimal import Decimal
-from typing import NoReturn
+from typing import Concatenate, NoReturn
 
 from vestpy.markets import Market
-from vestpy.session import log as print_log
-from vestpy.trade.account import Order, Position
+from vestpy.trade.account import STOP_LOSS, TAKE_PROFIT, Order, Position
+from vestpy.trade.events import (
+    Armed,
+    Confirmed,
+    Disarmed,
+    Event,
+    Halt,
+    Note,
+    Sent,
+    Triggered,
+    in_listener,
+    print_event,
+)
 from vestpy.trade.feed import LiveFeed
 from vestpy.trade.form import OrderForm
-from vestpy.trade.rules import Entry, Limits, Refused, Side, trading, worst_loss
-
-OPENING = "POSITION_ORDER_TYPE_OPEN"
-NEVER_FILLED = ("cancelled", "rejected", "failed", "expired")
-ENDED = ("filled", *NEVER_FILLED)
-EXIT_GONE = ("CANCELED", "COMPLETED")
+from vestpy.trade.page_thread import PageThread
+from vestpy.trade.rules import (
+    Entry,
+    Limits,
+    Refused,
+    Side,
+    Ticket,
+    reached,
+    trading,
+    watched,
+    worst_loss,
+)
 
 
 class Rejected(Exception):
@@ -38,21 +66,23 @@ class Halted(Exception):
     """The trader can't explain the account's state and has stopped."""
 
 
-@dataclass(frozen=True, slots=True)
-class Ticket:
-    """An entry and what Vest confirmed. A dry run has no order."""
+def _not_from_listener() -> None:
+    if in_listener():
+        raise RuntimeError("don't call the trader from an event listener: queue the event and act on it from your own thread")
 
-    entry: Entry
-    worst_loss: Decimal
-    order: Order | None = None
-    position: Position | None = None
 
-    def __str__(self) -> str:
-        got = "" if self.order is None else f": {self.order.status} at {self.order.fill_price or '-'}"
-        return f"{self.entry} (worst loss ${self.worst_loss:.4f}){got}"
+def _on_page[**P, R](method: Callable[Concatenate[Trader, P], R]) -> Callable[Concatenate[Trader, P], R]:
+    @functools.wraps(method)
+    def on_page(self: Trader, *args: P.args, **kwargs: P.kwargs) -> R:
+        _not_from_listener()
+        return self.page_thread.run(lambda: method(self, *args, **kwargs))
+
+    return on_page
 
 
 class Trader:
+    """Made by `connect()`."""
+
     def __init__(
         self,
         form: OrderForm,
@@ -60,9 +90,10 @@ class Trader:
         limits: Limits,
         market: Market,
         *,
+        page_thread: PageThread,
         live: bool = False,
         wait_s: float = 5.0,
-        log: Callable[[str], None] = print_log,
+        emit: Callable[[Event], None] = print_event,
     ) -> None:
         self._form = form
         self._feed = feed
@@ -71,17 +102,46 @@ class Trader:
         self._trading = trading(market)
         self._live = live
         self._wait_s = wait_s
-        self._log = log
+        self._emit = emit
+        self.page_thread = page_thread
         self.halted: str | None = None
+        self._numbers = itertools.count(1)
+        self._working: Ticket | None = None  # used only on the page's thread
+        self._outcomes: dict[int, Ticket | Exception] = {}
+        self._done = threading.Condition()
+        self._left = False
+        page_thread.idle = self._watch
 
     def _halt(self, why: str) -> NoReturn:
         self.halted = self.halted or why
-        self._log(f"HALTED: {why}")
+        self._emit(Halt(why))
+        working = self._working
+        if working is not None and working.order is None:
+            self._disarm(working, "halted", Halted(why))
+        elif working is not None:
+            self._working = None
+            self._record_outcome(working, Halted(why))
+        with self._done:
+            self._done.notify_all()
         raise Halted(why)
 
-    def _refuse_if_halted(self) -> None:
+    def _refuse_if_stopped(self) -> None:
+        if self._left:
+            raise Refused("the trader has left")
         if self.halted is not None:
             raise Halted(self.halted)
+
+    def _refuse_if_busy(self) -> None:
+        self._refuse_if_stopped()
+        if self._working is not None:
+            raise Refused(f"an entry is already working: {self._working}")
+
+    def _refuse_if_abandoned(self) -> None:
+        """The caller stopped waiting (Ctrl-C), so start nothing it can't hear about."""
+        if self.page_thread.abandoned():
+            self._clear_form()
+            self._emit(Note("the caller stopped waiting, so nothing was sent"))
+            raise Refused("the caller stopped waiting, so nothing was sent")
 
     def _page_says(self) -> str:
         try:
@@ -89,7 +149,7 @@ class Trader:
         except Exception:
             return "page unreadable"
 
-    # -- checks ---------------------------------------------------------------
+    # Checks
 
     def _wrong_page(self) -> str | None:
         if self._form.path() not in self._trading.pages:
@@ -100,16 +160,21 @@ class Trader:
             return "a pop-up is open on the page"
         return None
 
-    def _check_flat(self) -> None:
+    def _not_flat(self) -> str | None:
         shown = self._form.count("active-positions"), self._form.count("open-orders")
         committed = self._form.committed()
         if shown != (0, 0) or committed != (0, 0):
-            raise Refused(
+            return (
                 f"the page shows {shown[0]} positions (${committed[0]}) and {shown[1]} orders (${committed[1]});"
                 " it must show none"
             )
-        if self._feed.look(lambda: bool(self._feed.state.open_positions() or self._feed.state.resting_orders())):
-            raise Refused("the account feed shows an open position or order")
+        if self._feed.look(lambda: bool(self._feed.state.open_positions() or self._feed.state.open_orders())):
+            return "the account feed shows an open position or order"
+        return None
+
+    def _check_flat(self) -> None:
+        if (problem := self._not_flat()) is not None:
+            raise Refused(problem)
 
     def _check_ready(self) -> None:
         problem = self._feed.problem() or self._wrong_page()
@@ -117,12 +182,18 @@ class Trader:
             raise Refused(problem)
         self._check_flat()
 
-    def _check_entry(self, entry: Entry) -> Decimal:
-        """Everything that must hold before an entry; returns its worst loss."""
+    def _check_entry(self, entry: Entry, *, reached_ok: bool = False) -> Decimal:
+        """Everything that must hold before an entry; returns its worst loss.
+
+        With `reached_ok`, a stop entry whose trigger has been reached is judged as if sent now.
+        """
         self._check_ready()
-        if self._feed.book is None:
+        book = self._feed.book
+        if book is None:
             raise Refused("no bid/ask yet")
-        loss = worst_loss(entry, self._market, self._limits, self._feed.book)
+        if reached_ok and entry.trigger is not None and reached(entry, book):
+            entry = entry.triggered()
+        loss = worst_loss(entry, self._market, self._limits, book)
         left = self._form.drawdown_left()
         if loss >= left:
             raise Refused(f"the stop would lose ${loss:.2f}, and the account closes after ${left}")
@@ -152,30 +223,71 @@ class Trader:
             return f"the page won't accept the order ({self._page_says()})"
         return None
 
-    # -- entries --------------------------------------------------------------
+    # Entries
 
+    @_on_page
     def market(self, side: Side, size: Decimal, *, sl: Decimal, tp: Decimal | None = None) -> Ticket:
         """All or nothing (FOK), so there is never a part-filled entry."""
         return self._enter(Entry(side, size, sl, tp, None, "FOK"))
 
+    @_on_page
     def limit(self, side: Side, size: Decimal, price: Decimal, *, sl: Decimal, tp: Decimal | None = None) -> Ticket:
-        """Post-only (ALO): Vest rejects it rather than let it fill on arrival. Follow with `wait_filled`."""
+        """Post-only (ALO): Vest rejects it rather than let it fill on arrival. Then see `wait_filled`."""
         return self._enter(Entry(side, size, sl, tp, price, "ALO"))
 
+    @_on_page
+    def stop(self, side: Side, size: Decimal, trigger: Decimal, *, sl: Decimal, tp: Decimal | None = None) -> Ticket:
+        """At the trigger, send an all-or-nothing (FOK) market order. Then see `wait_filled`, `move` and `drop`.
+
+        Until then the form on the page stays filled, one click from a real order, in a
+        dry run too. The ticket's worst loss assumes a fill at the trigger; it is checked
+        again with the real price before the click.
+        """
+        return self._arm(Entry(side, size, sl, tp, None, "FOK", trigger))
+
+    @_on_page
+    def stop_limit(
+        self, side: Side, size: Decimal, trigger: Decimal, limit: Decimal, *, sl: Decimal, tp: Decimal | None = None
+    ) -> Ticket:
+        """At the trigger, send a limit (GTC) at `limit`, at or past the trigger.
+
+        It fills at once at `limit` or better, or rests there. A fill of part of the
+        size is closed, and halts.
+        """
+        return self._arm(Entry(side, size, sl, tp, limit, "GTC", trigger))
+
     def _enter(self, entry: Entry) -> Ticket:
-        self._refuse_if_halted()
+        self._refuse_if_busy()
         self._check_entry(entry)
+        ticket = self._fill(entry, next(self._numbers))
+        if self._live:
+            return self._track(self._send(ticket))
+        self._clear_form()
+        self._emit(Note(f"dry run, not sent: {ticket}"))
+        self._record_outcome(ticket, ticket)
+        return ticket
+
+    def _arm(self, entry: Entry) -> Ticket:
+        self._refuse_if_busy()
+        self._check_entry(entry)
+        ticket = self._fill(entry, next(self._numbers))
+        self._refuse_if_abandoned()
+        self._working = ticket
+        self._emit(Armed(ticket))
+        return ticket
+
+    def _fill(self, entry: Entry, number: int) -> Ticket:
+        """Fill the form, then check the entry and the form again: filling takes a second or two.
+
+        A trigger reached meanwhile is fine: the entry is judged as sent, and fires next.
+        """
         try:
             self._form.fill(entry, self._trading.size_unit)
-            ticket = Ticket(entry, self._check_entry(entry))  # again: filling took a second or two
+            ticket = Ticket(entry, self._check_entry(entry, reached_ok=True), number)
             self._check_form(entry)
         except Exception:
             self._clear_form()
             raise
-        if self._live:
-            return self._send(ticket)
-        self._clear_form()
-        self._log(f"dry run, not sent: {ticket}")
         return ticket
 
     def _clear_form(self) -> None:
@@ -183,130 +295,263 @@ class Trader:
         try:
             self._form.clear()
         except Exception as e:
-            self._log(f"couldn't clear the form ({type(e).__name__}); clear it on the page")
+            self._emit(Note(f"couldn't clear the form ({type(e).__name__}); clear it on the page"))
 
     def _send(self, ticket: Ticket) -> Ticket:
-        seen = self._feed.look(lambda: len(self._feed.updates))
-        self._log(f"sending: {ticket}")
+        known = self._feed.look(lambda: set(self._feed.state.orders))
+        sent = Sent(ticket)
         try:
+            self._refuse_if_abandoned()
             self._form.submit(ticket.entry.side)
         except Refused:
             self._clear_form()
             raise
         except Exception as e:
             self._halt(f"the click may have gone through ({type(e).__name__}: {e}); check the page")
-        order = self._feed.wait_for(lambda: self._placed(ticket.entry, seen), self._wait_s)
+        self._emit(sent)
+        order = self._feed.wait_for(lambda: self._placed(ticket.entry, known), self._wait_s)
         if order is None:
             self._halt(f"no such order appeared within {self._wait_s:g} s of the click; check the page ({self._page_says()})")
-        return self._confirm(ticket, order)
+        return self._confirm_or_undo(ticket, order)
 
-    def _placed(self, entry: Entry, seen: int) -> Order | None:
-        """The entry's own order. Someone else's order, or a different size, isn't it."""
-        asked = (OPENING, self._market.symbol, entry.side, entry.size, entry.kind)
-        orders = (o for update in self._feed.updates[seen:] for o in update.orders)
-        return next((o for o in orders if (o.purpose, o.symbol, o.side, o.quantity, o.order_type) == asked), None)
+    def _placed(self, entry: Entry, known: set[str]) -> Order | None:
+        """The entry's own order: one Vest hadn't reported before the click. An earlier order
+        sent again, someone else's order, or a different size isn't it."""
+        asked = (True, self._market.symbol, entry.side, entry.size, entry.order_type)
+        orders = (o for o in self._feed.state.orders.values() if o.order_id not in known)
+        return next((o for o in orders if (o.opening, o.symbol, o.side, o.quantity, o.order_type) == asked), None)
 
-    def wait_filled(self, ticket: Ticket, timeout_s: float) -> Ticket | None:
-        """Wait for a resting limit to fill and its stop to go active; None if it is still resting.
-
-        Nothing else checks that stop: keep calling this until it returns a ticket, or cancel.
-        """
-        if ticket.order is None:
-            return None
-        order_id = ticket.order.order_id
-
-        def moved() -> Order | None:
-            order = self._feed.state.orders[order_id]
-            return order if order.status != "accepted" or order.executed else None
-
-        order = self._feed.wait_for(moved, timeout_s)
-        if self._feed.broken is not None:
-            self._halt(f"{self._feed.broken}, and a limit order is out there; check the page")
-        return None if order is None else self._confirm(ticket, order)
-
-    def _confirm(self, ticket: Ticket, order: Order) -> Ticket:
+    def _confirm_or_undo(self, ticket: Ticket, order: Order) -> Ticket:
         """Believe the entry only once Vest confirms it and its stop. Otherwise undo it and halt."""
         try:
-            confirmed = self._confirmed(ticket, order)
+            confirmed = self._await_vest(ticket, order)
         except Rejected:
             raise
         except Exception as e:
-            self._log(f"undoing the entry: {e}")
-            self._attempt(lambda: self._cancel_if_resting(order.order_id))
+            self._emit(Note(f"undoing the entry: {e}"))
+            self._attempt(lambda: self._cancel_if_open(order.order_id))
             self._attempt(lambda: self._close_if_open(order.position_id))
             self._halt(f"{e}; check the page")
-        self._log(f"confirmed: {confirmed}")
+        self._emit(Confirmed(confirmed))
         return confirmed
 
-    def _confirmed(self, ticket: Ticket, order: Order) -> Ticket:
+    def _await_vest(self, ticket: Ticket, order: Order) -> Ticket:
+        """Wait until Vest has finished with the entry's order (a limit's may also rest in the book)
+        and holds its stop. Rejected if it never filled; RuntimeError for anything else."""
         state, entry = self._feed.state, ticket.entry
-        settled = ENDED if entry.price is None else ("accepted", *ENDED)
 
-        def settle() -> Order | None:
+        def final(o: Order) -> bool:
+            return o.ended or (entry.price is not None and o.accepted)
+
+        def finished() -> Order | None:
             now = state.orders[order.order_id]
-            return now if now.status in settled else None
+            return now if final(now) else None
 
-        self._feed.wait_for(settle, self._wait_s)
+        self._feed.wait_for(finished, self._wait_s)
         order = self._feed.look(lambda: state.orders[order.order_id])
-        resting = order.status == "accepted" and not order.executed
-        if order.status in NEVER_FILLED and not order.executed:
+        if order.never_filled and not order.executed:
             raise Rejected(f"{order.status} ({self._page_says()})")
-        if order.status not in settled or (order.executed != entry.size and not resting):
+        if not final(order) or (order.executed != entry.size and not order.resting):
             raise RuntimeError(f"the entry is {order.status} with {order.executed} of {entry.size} filled")
-        if self._feed.wait_for(lambda: self._protected(order, entry, resting) or None, self._wait_s) is None:
+        if self._feed.wait_for(lambda: self._protected(order, entry) or None, self._wait_s) is None:
             raise RuntimeError(f"the entry is {order.status}, but its stop isn't confirmed")
         position = self._feed.look(lambda: state.positions.get(order.position_id))
         return replace(ticket, order=order, position=position)
 
-    def _protected(self, order: Order, entry: Entry, resting: bool) -> bool:
+    def _protected(self, order: Order, entry: Entry) -> bool:
+        """Vest holds the entry's stop (and target) at market: active, or set to activate while it rests."""
         position = self._feed.state.positions.get(order.position_id)
-        if position is not None and position.status == "closed":
-            return position.close_reason in ("stop_loss", "take_profit")
-        wanted = {("stop_loss", entry.sl)}
+        if position is not None and position.closed:
+            return position.closed_by_exit
+        wanted = {(STOP_LOSS, entry.sl)}
         if entry.tp is not None:
-            wanted.add(("take_profit", entry.tp))
-        good = ("CREATED", "ACTIVATED") if resting else ("ACTIVATED",)
+            wanted.add((TAKE_PROFIT, entry.tp))
         exits = self._feed.state.exits_of(order.position_id)
-        return wanted <= {(e.kind, e.trigger) for e in exits if e.event in good and e.execution == "market"}
+        held = {(e.kind, e.trigger) for e in exits if e.at_market and (e.active or (order.resting and e.pending))}
+        return wanted <= held
 
-    # -- exits ----------------------------------------------------------------
+    # The working entry
 
+    @_on_page
+    def move(self, ticket: Ticket, *, sl: Decimal, tp: Decimal | None = None) -> Ticket:
+        """New stop and target for a stop entry still waiting. Levels that break a rule leave
+        the old ones armed; a form that fails disarms it."""
+        self._refuse_if_stopped()
+        armed = self._armed(ticket)
+        entry = replace(armed.entry, sl=sl, tp=tp)
+        self._check_entry(entry, reached_ok=True)
+        try:
+            moved = self._fill(entry, armed.number)
+            self._refuse_if_abandoned()
+        except Exception as e:
+            self._disarm(armed, f"couldn't move it: {e}")
+            raise
+        self._working = moved
+        self._emit(Armed(moved))
+        return moved
+
+    @_on_page
+    def drop(self, ticket: Ticket) -> None:
+        """Drop an entry that hasn't filled: disarm it while it waits, cancel its order once it rests on Vest."""
+        working = self._working
+        if working is None or working.number != ticket.number:
+            raise Refused(f"#{ticket.number} isn't working: it has filled or ended")
+        if working.order is None:
+            self._disarm(working, "dropped")
+        else:
+            self.cancel(working.order.order_id)
+
+    def _armed(self, ticket: Ticket) -> Ticket:
+        armed = self._working
+        if armed is None or armed.number != ticket.number or armed.order is not None:
+            raise Refused(f"#{ticket.number} isn't waiting for its trigger")
+        return armed
+
+    def _disarm(self, ticket: Ticket, why: str, outcome: Exception | None = None) -> None:
+        self._working = None
+        self._clear_form()
+        self._emit(Disarmed(ticket, why))
+        self._record_outcome(ticket, outcome or Refused(f"disarmed: {why}"))
+
+    def wait_filled(self, ticket: Ticket, timeout_s: float) -> Ticket | None:
+        """Wait for a stop entry or a resting limit to fill, with its stop active.
+
+        None if it is still waiting at the timeout. Otherwise raises what ended it:
+        Refused (disarmed, or refused at the trigger), Rejected or Halted. A dry run
+        returns its ticket, with no order, once it would have been sent.
+        """
+        _not_from_listener()
+        with self._done:
+            self._done.wait_for(lambda: ticket.number in self._outcomes or self.halted is not None or self._left, timeout_s)
+            outcome = self._outcomes.get(ticket.number)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if outcome is None and self.halted is not None:
+            raise Halted(self.halted)
+        if outcome is None and self._left:
+            raise RuntimeError(f"the trader left before #{ticket.number} ended")
+        return outcome
+
+    def _record_outcome(self, ticket: Ticket, outcome: Ticket | Exception) -> None:
+        with self._done:
+            self._outcomes[ticket.number] = outcome
+            self._done.notify_all()
+
+    def _track(self, ticket: Ticket) -> Ticket:
+        """A resting order is watched until it fills. Anything else is done."""
+        if ticket.order is not None and ticket.order.resting:
+            self._working = ticket
+        else:
+            self._record_outcome(ticket, ticket)
+        return ticket
+
+    def _watch(self) -> None:
+        """Between calls, on the page's thread: send a stop entry at its trigger, confirm a resting limit's fill."""
+        ticket = self._working
+        if ticket is None or self.halted is not None or self._left:
+            return
+        try:
+            if ticket.order is None:
+                self._watch_trigger(ticket)
+            else:
+                self._watch_fill(ticket)
+        except (Halted, Refused, Rejected):
+            pass  # reported and settled where it happened
+        except Exception as e:
+            try:
+                self._halt(f"{type(e).__name__} while watching #{ticket.number}: {e}; check the page")
+            except Halted:
+                pass
+
+    def _watch_trigger(self, armed: Ticket) -> None:
+        if self._feed.broken is not None:
+            self._disarm(armed, self._feed.broken)
+            return
+        book = self._feed.look(lambda: None if self._feed.problem() else self._feed.book)
+        if book is None or not reached(armed.entry, book):
+            return  # an old price never triggers
+        self._working = None
+        self._emit(Triggered(armed, str(watched(armed.entry, book))))
+        entry = armed.entry.triggered()
+        try:
+            ticket = replace(armed, worst_loss=self._check_entry(entry))
+            self._check_form(entry)
+        except Exception as e:  # nothing was sent
+            self._disarm(armed, f"refused at the trigger: {e}")
+            return
+        if not self._live:
+            self._clear_form()
+            self._emit(Note(f"dry run, not sent: {ticket}"))
+            self._record_outcome(ticket, ticket)
+            return
+        try:
+            self._track(self._send(ticket))
+        except Refused as e:  # nothing was sent
+            self._emit(Disarmed(ticket, f"the page refused the click: {e}"))
+            self._record_outcome(ticket, e)
+        except Exception as e:
+            self._record_outcome(ticket, e)
+            raise
+
+    def _watch_fill(self, ticket: Ticket) -> None:
+        order_id = ticket.order.order_id if ticket.order else ""
+        if (problem := self._feed.account_problem()) is not None:  # a fill would go unseen
+            self._halt(f"{problem}, and a limit order is out there; check the page")
+        order = self._feed.look(lambda: self._feed.state.orders[order_id])
+        if order.resting:
+            return
+        self._working = None
+        try:
+            self._track(self._confirm_or_undo(ticket, order))
+        except Exception as e:
+            self._record_outcome(ticket, e)
+            raise
+
+    # Exits
+
+    @_on_page
     def cancel(self, order_id: str) -> Order | None:
         """Cancel a resting order. If any of it filled first, that position is closed too."""
 
         def ended() -> Order | None:
             order = self._feed.state.orders.get(order_id)
-            return order if order is not None and order.status in ENDED else None
+            return order if order is not None and order.ended else None
 
         order = self._press("cancel the order", lambda: self._form.press_cancel(order_id), ended)
         if order is not None and order.executed:
             self._close_if_open(order.position_id)
             self._halt(f"{order.executed} filled before the cancel, and was closed")
+        working = self._working
+        if order is not None and working is not None and working.order is not None and working.order.order_id == order_id:
+            self._working = None
+            self._record_outcome(working, Rejected("cancelled"))
         return order
 
+    @_on_page
     def close(self, position_id: str) -> Position | None:
         """Close a position at market. Works when halted, and checks no stop is left behind."""
         state = self._feed.state
 
         def closed() -> Position | None:
             position = state.positions.get(position_id)
-            return position if position is not None and position.status == "closed" else None
+            return position if position is not None and position.closed else None
 
         def no_exits() -> bool | None:
-            return all(e.event in EXIT_GONE for e in state.exits_of(position_id)) or None
+            return all(e.gone for e in state.exits_of(position_id)) or None
 
-        position = self._press("close the position", lambda: self._form.press_close(position_id), closed)
+        known = self._feed.look(lambda: state.positions.get(position_id))
+        size = known.quantity if known is not None and known.quantity else None  # unknown if opened before we connected
+        position = self._press("close the position", lambda: self._form.press_close(position_id, size), closed)
         if position is None:
             return None
         if self._feed.wait_for(no_exits, self._wait_s) is None:
             self._halt("the position closed but a stop or target is still there; check the page")
-        self._log(f"closed at {position.close_price} ({position.close_reason}), pnl {position.pnl}, fees {position.fee}")
         return position
 
     def _press[T](self, doing: str, press: Callable[[], None], done: Callable[[], T | None]) -> T | None:
         """Press one button and wait for the feed to show it worked; anything else halts."""
         if not self._live:
-            self._log(f"dry run, didn't {doing}")
+            self._emit(Note(f"dry run, didn't {doing}"))
             return None
         try:
             problem = self._wrong_page()
@@ -321,8 +566,8 @@ class Trader:
             self._halt(f"tried to {doing}, but it wasn't confirmed; check the page ({self._page_says()})")
         return result
 
-    def _cancel_if_resting(self, order_id: str) -> None:
-        if self._feed.look(lambda: self._feed.state.orders[order_id].status) not in ENDED:
+    def _cancel_if_open(self, order_id: str) -> None:
+        if not self._feed.look(lambda: self._feed.state.orders[order_id].ended):
             self.cancel(order_id)
 
     def _close_if_open(self, position_id: str) -> None:
@@ -330,36 +575,57 @@ class Trader:
             state = self._feed.state
             position = state.positions.get(position_id)
             filled = any(o.executed for o in state.orders.values() if o.position_id == position_id)
-            return filled and (position is None or position.status != "closed")
+            return filled and (position is None or not position.closed)
 
         if self._feed.look(is_open):
             self.close(position_id)
 
     def _attempt(self, act: Callable[[], object]) -> None:
+        """Do `act` and carry on whatever happens. A halt has told why already; anything else is noted."""
         try:
             act()
+        except Halted:
+            pass
         except Exception as e:
-            self._log(f"that didn't work ({type(e).__name__}: {e})")
+            self._emit(Note(f"that didn't work ({type(e).__name__}: {e})"))
 
+    @_on_page
     def flatten(self) -> None:
-        """Cancel every order we know of, close every position the page shows, then check it worked."""
-        for order in self._feed.look(self._feed.state.resting_orders):
+        """Drop a waiting stop entry, cancel every order we know of, close every position the page shows, then check."""
+        if self._working is not None and self._working.order is None:
+            self._disarm(self._working, "flattening")
+        for order in self._feed.look(self._feed.state.open_orders):
             self._attempt(lambda o=order: self.cancel(o.order_id))
         for position_id in self._form.position_ids():
             self._attempt(lambda p=position_id: self.close(p))
         if self._live:
-            try:
-                self._check_flat()
+            try:  # Vest reports the close before the page redraws, so give the page a moment
+                problem = None if self._form.until(lambda: self._not_flat() is None) else self._not_flat()
             except Refused as e:
-                self._halt(f"not flat: {e}")
+                problem = str(e)
+            if problem is not None:
+                self._halt(f"not flat: {problem}")
 
+    @_on_page
+    def leave(self) -> None:
+        """Take no more entries. A waiting stop entry is dropped; a resting order stays on Vest with its stop, unwatched."""
+        self._left = True
+        working, self._working = self._working, None
+        if working is not None and working.order is None:
+            self._disarm(working, "the trader left")
+        elif working is not None:
+            self._emit(Note(f"left on Vest, with its stop, unwatched: {working}"))
+        with self._done:
+            self._done.notify_all()
+
+    @_on_page
     def set_leverage(self, value: int) -> None:
-        self._refuse_if_halted()
+        self._refuse_if_busy()
         if value > self._limits.max_leverage:
             raise Refused(f"{value}x is over the limit of {self._limits.max_leverage}x")
         self._check_ready()
         if not self._live:
-            self._log(f"dry run, leverage stays {self._form.leverage()}x")
+            self._emit(Note(f"dry run, leverage stays {self._form.leverage()}x"))
             return
         try:
             self._form.set_leverage(value)

@@ -1,6 +1,12 @@
 """The account messages on Vest's private socket (`account_state`), parsed strictly.
 
-Formats are as captured 2026-12-01. A message that doesn't fit raises UnexpectedShape.
+Formats are as captured 2026-12-01 and 2026-12-03. A message that doesn't fit raises
+UnexpectedShape.
+
+This is the one place that knows Vest's words (statuses, events, reasons) and what they
+mean: everything else asks the properties below. A word Vest adds or renames falls on
+the safe side: an order whose status isn't known to have ended is still open, and so is
+a position that isn't known to be closed or waiting.
 """
 
 from __future__ import annotations
@@ -12,6 +18,12 @@ from decimal import Decimal
 from vestpy.fields import UnexpectedShape, decimal, obj, objects, opt_decimal, opt_text, text
 
 CHANNEL = "account_state"
+
+# Vest's words, as its messages spell them.
+NEVER_FILLED = frozenset({"cancelled", "rejected", "failed", "expired"})
+ENDED = NEVER_FILLED | {"filled"}
+OPENING = "POSITION_ORDER_TYPE_OPEN"  # an order's purpose; the others are _REDUCE and _CLOSE
+STOP_LOSS, TAKE_PROFIT = "stop_loss", "take_profit"  # an exit's kind, and a position's close reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +42,31 @@ class Order:
     fee: Decimal
     close_reason: str | None
 
+    @property
+    def ended(self) -> bool:
+        """Filled, or finished without filling: nothing more will happen to it."""
+        return self.status in ENDED
+
+    @property
+    def never_filled(self) -> bool:
+        """Finished without filling all of it: cancelled, rejected, failed or expired."""
+        return self.status in NEVER_FILLED
+
+    @property
+    def accepted(self) -> bool:
+        """In Vest's book, perhaps partly filled."""
+        return self.status == "accepted"
+
+    @property
+    def resting(self) -> bool:
+        """In Vest's book with nothing filled yet."""
+        return self.accepted and not self.executed
+
+    @property
+    def opening(self) -> bool:
+        """Opens a position, rather than reducing or closing one."""
+        return self.purpose == OPENING
+
 
 @dataclass(frozen=True, slots=True)
 class Position:
@@ -44,6 +81,20 @@ class Position:
     status: str
     close_reason: str | None
 
+    @property
+    def closed(self) -> bool:
+        return self.status == "closed"
+
+    @property
+    def open(self) -> bool:
+        """Holding something: neither closed nor still waiting for its order to fill."""
+        return not self.closed and self.status != "waiting"
+
+    @property
+    def closed_by_exit(self) -> bool:
+        """Closed by its own stop loss or take profit."""
+        return self.closed and self.close_reason in (STOP_LOSS, TAKE_PROFIT)
+
 
 @dataclass(frozen=True, slots=True)
 class Exit:
@@ -55,6 +106,23 @@ class Exit:
     event: str  # CREATED, ACTIVATED, TRIGGERED, COMPLETED or CANCELED
     execution: str
     trigger: Decimal
+
+    @property
+    def pending(self) -> bool:
+        """Created with an entry that hasn't filled yet; it activates when the entry fills."""
+        return self.event == "CREATED"
+
+    @property
+    def active(self) -> bool:
+        return self.event == "ACTIVATED"
+
+    @property
+    def gone(self) -> bool:
+        return self.event in ("CANCELED", "COMPLETED")
+
+    @property
+    def at_market(self) -> bool:
+        return self.execution == "market"
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,10 +211,11 @@ class AccountState:
             self.balance = update.balance
 
     def open_positions(self) -> list[Position]:
-        return [p for p in self.positions.values() if p.status not in ("closed", "waiting")]
+        return [p for p in self.positions.values() if p.open]
 
-    def resting_orders(self) -> list[Order]:
-        return [o for o in self.orders.values() if o.status in ("pending", "accepted")]
+    def open_orders(self) -> list[Order]:
+        """Every order not known to have ended, whatever Vest calls its status."""
+        return [o for o in self.orders.values() if not o.ended]
 
     def exits_of(self, position_id: str) -> list[Exit]:
         return [e for e in self.exits.values() if e.position_id == position_id]

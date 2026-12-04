@@ -6,10 +6,14 @@
     limits = Limits(account="Account 02 Instant", max_size=D("0.0001"), max_loss=D("0.10"), max_leverage=10)
     with connect(limits) as trader:  # a dry run; live=True really sends
         trader.market("buy", D("0.0001"), sl=D("27000"), tp=D("27400"))
+        waiting = trader.stop("buy", D("0.0001"), D("27250"), sl=D("27200"), tp=D("27350"))
+        trader.wait_filled(waiting, 600)
+
+Events (`vestpy.trade.events`) report each step, and what Vest says about the account.
 """
 
 from vestpy.trade.connect import connect
-from vestpy.trade.rules import Entry, Limits, Refused
-from vestpy.trade.trader import Halted, Rejected, Ticket, Trader
+from vestpy.trade.rules import Entry, Limits, Refused, Ticket
+from vestpy.trade.trader import Halted, Rejected, Trader
 
 __all__ = ["Entry", "Halted", "Limits", "Refused", "Rejected", "Ticket", "Trader", "connect"]
