@@ -6,6 +6,7 @@ Slow, so it only runs when asked for: uv run pytest -m browser
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -609,6 +610,33 @@ def test_set_leverage_waits_for_a_slow_page(show: Open) -> None:
 
 
 # The rest of the page
+
+
+def test_show_trades_selects_the_trades_tab_and_leaves_it_alone_after(show: Open) -> None:
+    vest = show()
+    before = vest.log()
+    assert vest.form.show_trades() is True
+    assert vest.page.get_by_test_id("activity-tab-trades").get_attribute("aria-selected") == "true"
+    assert vest.page.get_by_test_id("activity-tab-order-book").get_attribute("aria-selected") == "false"
+    assert vest.form.show_trades() is False
+    assert vest.log() == before
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    ("document.querySelector('[data-testid=\"activity-tab-trades\"]').onmousedown = null", "didn't take"),
+    ("document.querySelector('[data-testid=\"activity-tab-trades\"]').remove()", "found 0"),
+    ("document.querySelector('[data-testid=\"activity-tab-trades\"]').style.display = 'none'", "activity-tab-trades"),
+], ids=["doesn't take", "missing", "hidden"])
+def test_show_trades_fails_fast_when_the_tab_is_missing_or_does_not_take(show: Open, change: str, why: str) -> None:
+    """It shares the page's thread with the trigger watch, so it must never hold it: the
+    order form's 1.5 s patience held a stop back 1.25 s (review, 2026-12-04)."""
+    vest = show()
+    vest.js(change)
+    form = OrderForm(vest.page)  # the real patience, 1.5 s: it must not be what bounds this
+    began = time.monotonic()
+    with pytest.raises(FormError, match=why):
+        form.show_trades()
+    assert time.monotonic() - began < 0.8
 
 
 @pytest.mark.parametrize("n", [0, 1, 2, 12])

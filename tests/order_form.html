@@ -22,7 +22,8 @@ A test makes the page misbehave through `effects.<field>`, or by changing the pa
 <header></header>
 
 <!-- Same words and roles as the order form, outside it: nothing here may be picked up. -->
-<div role="tablist"><button role="tab" type="button" aria-selected="true" data-testid="activity-tab-order-book">Book</button></div>
+<div role="tablist"><button role="tab" type="button" aria-selected="true" data-testid="activity-tab-order-book">Book</button><!--
+  --><button role="tab" type="button" aria-selected="false" data-testid="activity-tab-trades">Trades</button></div>
 <button role="combobox" type="button">0.25</button><button role="combobox" type="button">USD</button>
 <button type="button">Notifications, 6 unread</button>
 
@@ -92,6 +93,9 @@ A test makes the page misbehave through `effects.<field>`, or by changing the pa
   }
   const effects = { type: () => set({ tif: OPTIONS.tif()[0] }) } // GUESS: each order type starts on its own TIF
   const log = []
+  const activityTabs = [...document.querySelectorAll('[data-testid^="activity-tab-"]')]
+  for (const tab of activityTabs)
+    tab.onmousedown = () => activityTabs.forEach(t => t.setAttribute("aria-selected", String(t == tab)))
   const num = text => Number(text.replace(/[$,]/g, ""))
   const later = (ms, f) => setTimeout(f, ms)
   const $ = id => document.querySelector(`[data-testid="${id}"]`)

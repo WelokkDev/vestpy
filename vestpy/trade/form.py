@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 
 LEVERAGES = (10, 20, 30, 40, 50)
 NUMBER = re.compile(r"\$?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)")
+TRADES_TAB = "activity-tab-trades"  # beside the chart, next to Book; mapped 2026-12-03
+QUICK_MS = 300  # all `show_trades` gives the page for a step
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -203,6 +205,28 @@ class OrderForm:
         if m is None:
             raise FormError(f"leverage shows {text!r}")
         return int(m.group(1))
+
+    def show_trades(self) -> bool:
+        """Show the Trades tab beside the chart: the page sends trades only while it shows.
+        True if it had to click it. Clicking it changes nothing on the account.
+
+        """
+        tab = self._page.get_by_test_id(TRADES_TAB)
+        if (found := tab.count()) != 1:
+            raise FormError(f"expected one {TRADES_TAB!r} on the page, found {found}")
+
+        def selected() -> bool:
+            return tab.get_attribute("aria-selected", timeout=QUICK_MS) == "true"
+
+        with _page_errors(f"showing {TRADES_TAB}"):
+            if selected():
+                return False
+            tab.click(timeout=QUICK_MS)
+            for _ in range(QUICK_MS // 25):
+                if selected():
+                    return True
+                self._page.wait_for_timeout(25)
+        raise FormError(f"clicked {TRADES_TAB}, but it didn't take")
 
     # Filling
 
