@@ -8,8 +8,12 @@ Three states, by who has to act:
   or the page's thread on one call for twice as long as the slowest normal call can take
   (SLOWEST_CALL_WAITS in `vestpy.trade.trader`: an entry Vest is slow to confirm, then its undo).
 - broken: it needs you. The feed broke (its socket closed, the tab went, the page
-  reconnected, or a message it can't read), the page's thread stopped (nothing is
-  watched or clicked any more), the trader halted, or it has left.
+  reconnected, or a message it can't read), the page dropped the bid/ask (it left the trade
+  page), the page's thread stopped (nothing is watched or clicked any more), the trader
+  halted, or it has left.
+
+A price stream's reasons are kept apart, in `prices` (`prices_state`), so they never hide the
+trader's.
 
 Each reason has a code for programs and words for people. Health keeps only the reasons
 for its state: once it is broken, an old price is beside the point.
@@ -38,12 +42,21 @@ Code = Literal[
     "book_stale",  # waiting: the bid/ask is older than BOOK_MAX_AGE_S
     "page_busy",  # waiting: the page's thread has been on one call for longer than a normal call takes
     "feed_broken",  # broken: the feed can't be trusted again
+    "book_off",  # broken: the page unsubscribed the bid/ask, as it does when it leaves the trade page
     "page_stopped",  # broken: the page's thread isn't running, so nothing is watched or clicked
     "halted",  # broken: the trader couldn't explain the account's state, and stopped
     "left",  # broken: the trader has left
+    # the price stream's
+    "trades_off",  # waiting: the page unsubscribed trades; vestpy clicks its Trades tab
+    "no_trades",  # waiting: no trades heard yet
+    "no_chart",  # waiting: no candles from the chart on the interval asked for
+    "chart_interval",  # broken: the chart shows another interval; set it on the page
+    "prices_broken",  # broken: a price message vestpy can't read
 ]
 
-BROKEN: frozenset[Code] = frozenset({"feed_broken", "page_stopped", "halted", "left"})
+BROKEN: frozenset[Code] = frozenset(
+    {"feed_broken", "book_off", "page_stopped", "halted", "left", "chart_interval", "prices_broken"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +83,16 @@ class Health:
     account_quiet_s: float | None  # since the account socket last spoke
     doing: str | None  # the call the page's thread is on, if any
     busy_s: float | None  # and for how long
+    prices: tuple[Reason, ...] = ()  # the price stream's, worst first; never in `state`
+
+    @property
+    def prices_state(self) -> State:
+        """"ready" when there is no stream, too."""
+        return _worst(list(self.prices))[0]
+
+    @property
+    def prices_codes(self) -> tuple[Code, ...]:
+        return tuple(r.code for r in self.prices)
 
     @property
     def why(self) -> str:
@@ -84,7 +107,15 @@ class Health:
         text = f"{self.state} ({self.why})" if self.reasons else self.state
         if (working := self.working) is not None:
             text += f"; {'armed' if working.order is None else 'resting'}: {working}"
+        if self.prices and not set(self.prices) <= set(self.reasons):  # under `watch` they're in both
+            text += f"; prices {self.prices_state} ({'; '.join(r.words for r in self.prices)})"
         return text
+
+
+def _worst(reasons: list[Reason]) -> tuple[State, tuple[Reason, ...]]:
+    """The worst state among `reasons`, and only the reasons for it."""
+    state: State = "broken" if any(r.state == "broken" for r in reasons) else "waiting" if reasons else "ready"
+    return state, tuple(r for r in reasons if r.state == state)
 
 
 def assess(
@@ -95,18 +126,20 @@ def assess(
     account_quiet_s: float | None,
     busy: tuple[str, float] | None,
     busy_after_s: float,
+    prices: list[Reason] | tuple[Reason, ...] = (),
 ) -> Health:
     """The worst state among `reasons`, with only the reasons for it. A page call running
-    over `busy_after_s` is one more."""
+    over `busy_after_s` is one more. `prices` are judged on their own."""
     if busy is not None and busy[1] > busy_after_s:
         reasons = [*reasons, Reason("page_busy", f"the page has been busy with {busy[0]} for {busy[1]:.0f} s")]
-    state: State = "broken" if any(r.state == "broken" for r in reasons) else "waiting" if reasons else "ready"
+    state, kept = _worst(reasons)
     return Health(
         state=state,
-        reasons=tuple(r for r in reasons if r.state == state),
+        reasons=kept,
         working=working,
         book_age_s=book_age_s,
         account_quiet_s=account_quiet_s,
         doing=None if busy is None else busy[0],
         busy_s=None if busy is None else busy[1],
+        prices=_worst(list(prices))[1],
     )

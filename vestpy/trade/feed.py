@@ -3,11 +3,16 @@
 Sends nothing to Vest, apart from refreshing the tab once at the start: that is how
 we see the private socket open, so we can tell later if it dies. Anything that can't
 be trusted afterwards (socket closed, tab gone, a message that doesn't parse) sets
-`broken`, and it stays set.
+`broken`, and it stays set. With `account=False` it watches prices only, and refreshes
+only with `reload`.
 
 Each change Vest reports goes to `emit` as an event, on this feed's thread, before
 anyone can read the change, so nothing acts on it before the listener hears it.
 `on_change` is called after every update, so the trader can look again.
+
+It follows which channels the page has on (`vestpy.channels`): `book_off` says the page
+dropped the bid/ask, as it does when it leaves the trade page. A price stream, if given,
+hears this market's other channels; its troubles never break the feed.
 
 `vitals()` says how the feed is doing without taking its lock, so `Trader.health()`
 can answer from any thread, even while the feed holds the lock to hand out an event.
@@ -20,15 +25,28 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
-from vestpy.cdp import CdpSession, TabReader, Target, connect_session, params, received_text
+from vestpy.cdp import (
+    CdpSession,
+    TabReader,
+    Target,
+    connect_session,
+    params,
+    received_text,
+    sent_text,
+)
+from vestpy.channels import Channels
+from vestpy.downloads import Downloads
 from vestpy.fields import UnexpectedShape
 from vestpy.markets import Market
 from vestpy.messages import TopOfBook, parse_depth
 from vestpy.trade.account import CHANNEL, AccountState, parse_account
-from vestpy.trade.events import Event, reported
+from vestpy.trade.events import Event, Note, reported
 from vestpy.trade.health import Code, Reason
+
+if TYPE_CHECKING:
+    from vestpy.prices.stream import PriceStream
 
 PRIVATE_PATH = "/ws/private"
 QUIET_AFTER_S = 45.0  # the page pings the private socket every 30 s
@@ -43,15 +61,20 @@ class Vitals:
     broken: str | None
     book_age_s: float | None  # since the last bid/ask
     account_quiet_s: float | None  # since the account socket last spoke (or opened)
+    book_off: bool = False  # the page unsubscribed the bid/ask
+    account: bool = True
+    prices: tuple[Reason, ...] = ()  # the price stream's; never in `reasons()`
 
     def reasons(self) -> list[Reason]:
         """Why the feed can't be trusted right now, worst first; empty when it can."""
         found: list[Reason] = []
         if self.broken is not None:
             found.append(Reason("feed_broken", self.broken))
-        if self.account_quiet_s is None:
+        if self.book_off:
+            found.append(Reason("book_off", "the page stopped sending the bid/ask, as it does when it leaves the trade page"))
+        if self.account and self.account_quiet_s is None:
             found.append(Reason("no_account", "the account socket hasn't opened yet"))
-        elif self.account_quiet_s > QUIET_AFTER_S:
+        elif self.account and self.account_quiet_s is not None and self.account_quiet_s > QUIET_AFTER_S:
             found.append(Reason("account_quiet", f"the account socket has been silent for {self.account_quiet_s:.0f} s"))
         if self.book_age_s is None:
             found.append(Reason("no_book", "no bid/ask yet"))
@@ -72,15 +95,26 @@ class LiveFeed(TabReader):
         clock: Callable[[], float] = time.monotonic,
         emit: Callable[[Event], None] = lambda _e: None,
         on_change: Callable[[], None] = lambda: None,
+        account: bool = True,
+        prices: PriceStream | None = None,
+        reload: bool | None = None,
     ) -> None:
         super().__init__(target, connect)
+        if not (account if reload is None else reload):
+            self.commands = TabReader.commands
         self._clock = clock
         self._emit = emit
         self._on_change = on_change
         self._market = market
+        self._account = account
+        self.prices = prices
+        self._channels = Channels()
+        self._downloads = Downloads(self._wants_history, self._history)
+        self._market_prefix = f"{market.symbol}@"
         self._private: str | None = None
         self._private_at: float | None = None  # set when the account socket opens
         self._book_at: float | None = None  # set with the first bid/ask
+        self._book_off = False
         self._changed = threading.Condition()
         self.state = AccountState()
         self.book: TopOfBook | None = None
@@ -94,10 +128,18 @@ class LiveFeed(TabReader):
             broken=broken,
             book_age_s=None if book_at is None else now - book_at,
             account_quiet_s=None if account_at is None else now - account_at,
+            book_off=self._book_off,
+            account=self._account,
+            prices=() if self.prices is None else tuple(self.prices.reasons()),
         )
 
+    @property
+    def book_off(self) -> bool:
+        """The page dropped the bid/ask: it has left the trade page. Takes no lock."""
+        return self._book_off
+
     def problem(self) -> str | None:
-        """Why the feed can't be trusted right now, or None."""
+        """Why the feed can't be trusted right now, or None. The price stream's reasons don't count."""
         found = self.vitals().reasons()
         return found[0].words if found else None
 
@@ -129,15 +171,33 @@ class LiveFeed(TabReader):
     def received(self, message: dict[str, object]) -> None:
         method, p = message.get("method"), params(message)
         if method == "Network.webSocketCreated":
-            if str(p.get("url", "")).partition("?")[0].endswith(PRIVATE_PATH):
+            if self._account and str(p.get("url", "")).partition("?")[0].endswith(PRIVATE_PATH):
                 self._private_opened(str(p.get("requestId", "")))
         elif method == "Network.webSocketClosed":
-            if self._private is not None and p.get("requestId") == self._private:
+            socket = str(p.get("requestId", ""))
+            if self._private is not None and socket == self._private:
                 self._break("the account socket closed")
+            self._channels_changed(self._channels.closed(socket))
+        elif (sent := sent_text(message)) is not None:
+            self._channels_changed(self._channels.sent(*sent))
+        elif (frame := received_text(message)) is not None:
+            self._frame(*frame)
         else:
-            frame = received_text(message)
-            if frame is not None:
-                self._frame(*frame)
+            self._downloads.received(message, self.session)
+
+    def _wants_history(self, url: str) -> bool:
+        prices = self.prices
+        if prices is None or prices.broken is not None:
+            return False
+        try:
+            return prices.wants_history(url)
+        except Exception:
+            return False
+
+    def _history(self, body: str | None, failed: str | None) -> None:
+        self._tell_prices(lambda prices: prices.history(body, failed))
+        with self._changed:  # connect waits for it
+            self._changed.notify_all()
 
     def _private_opened(self, socket: str) -> None:
         if self._private is not None:
@@ -145,6 +205,24 @@ class LiveFeed(TabReader):
         with self._changed:
             self._private, self._private_at = socket, self._clock()
             self._changed.notify_all()
+
+    def _channels_changed(self, changed: bool) -> None:
+        if not changed:
+            return
+        self._book_off = self._channels.state(self._market.book_channel) is False
+        self._tell_prices(lambda prices: prices.channels(self._channels))
+        self._on_change()
+
+    def _tell_prices(self, tell: Callable[[PriceStream], None]) -> None:
+        """Whatever goes wrong in the price stream stops it, never the feed."""
+        prices = self.prices
+        if prices is None or prices.broken is not None:
+            return
+        try:
+            tell(prices)
+        except Exception as e:
+            prices.broken = f"the price stream failed ({type(e).__name__}: {e}) and has stopped"
+            self._emit(Note(f"prices: {prices.broken}"))
 
     def _frame(self, socket: str, payload: str) -> None:
         if socket == self._private:
@@ -158,6 +236,8 @@ class LiveFeed(TabReader):
             return
         msg = cast(dict[str, object], parsed)
         channel = msg.get("channel")
+        if isinstance(channel, str):
+            self._channels_changed(self._channels.received(socket, channel))
         try:
             if channel == CHANNEL:
                 update = parse_account(msg)
@@ -175,5 +255,9 @@ class LiveFeed(TabReader):
                         self.book, self._book_at = top, self._clock()
                         self._changed.notify_all()
                     self._on_change()
+                    self._tell_prices(lambda prices: prices.book(top))
         except UnexpectedShape as e:
             self._break(f"can't read a {channel} message ({e})")
+            return
+        if isinstance(channel, str) and channel.startswith(self._market_prefix) and channel != self._market.book_channel:
+            self._tell_prices(lambda prices: prices.frame(channel, msg))

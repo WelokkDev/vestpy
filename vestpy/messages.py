@@ -107,7 +107,7 @@ def parse_exact_prints(msg: Mapping[str, object]) -> list[ExactPrint]:
 
 
 def parse_kline(msg: Mapping[str, object], interval_ms: int) -> ChartCandles:
-    """Strictly: each candle must span exactly `interval_ms`, the interval its channel names."""
+    """Each candle must span exactly `interval_ms`."""
     d = obj(msg.get("data"), "kline")
     return ChartCandles(
         _candle(d.get("previous"), "previous", interval_ms),
@@ -136,10 +136,8 @@ def _candle(row: object, what: str, interval_ms: int) -> Candle:
 
 
 def parse_kline_rows(payload: object, interval_ms: int) -> tuple[list[Candle], Decimal | None]:
-    """The chart's candle download (`GET /v2/klines`): `{"data": [[start_ms, open, high, low,
-    close, volume, end_ms, ...], ...], "rollAdjustment": ...}`. Amounts came as JSON numbers in
-    2026-11; read the body with `json.loads(body, parse_float=Decimal)` to keep them as sent.
-    Text is taken too. Each candle must span exactly `interval_ms`."""
+    """The chart's candle download (`GET /v2/klines`). Its amounts are JSON numbers: read the
+    body with `json.loads(body, parse_float=Decimal)` to keep them exact."""
     d = obj(payload, "klines")
     rows = d.get("data")
     if not isinstance(rows, list):

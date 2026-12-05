@@ -120,6 +120,11 @@ class Trader:
         page_thread.idle = self._watch
         page_thread.idle_doing = "the working entry"
 
+    @property
+    def working(self) -> Ticket | None:
+        """The armed stop entry or resting limit, if any. Takes no lock."""
+        return self._working
+
     def _halt(self, why: str) -> NoReturn:
         self.halted = self.halted or why
         self._emit(Halt(why))
@@ -648,7 +653,7 @@ class Trader:
         """Whether the trader could act right now, and if not, why: see `vestpy.trade.health`.
 
         Reads values kept up to date for it, without a lock, so any thread may call it at any
-        moment, an event listener included.
+        moment, an event listener included. A price stream's reasons are kept apart, in `prices`.
         """
         vitals = self._feed.vitals()
         stopped: list[Reason] = []
@@ -665,4 +670,5 @@ class Trader:
             account_quiet_s=vitals.account_quiet_s,
             busy=self.page_thread.busy(),
             busy_after_s=2 * SLOWEST_CALL_WAITS * self._wait_s,
+            prices=vitals.prices,
         )

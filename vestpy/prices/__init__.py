@@ -1,0 +1,20 @@
+"""Vest's live prices from your open Vest tab, as events: tick by tick, or finished bars.
+
+Off unless asked for, and nothing is written anywhere.
+
+    from vestpy.prices import watch                 # prices only: no login, no orders
+    with watch("5m", on_event=inbox.put):           # or "ticks", "1s", "1m", ...
+        ...
+
+    from vestpy.trade import connect                # or beside the trader
+    with connect(limits, prices="5m", on_event=inbox.put) as trader:
+        ...
+
+In the terminal: `python -m vestpy.prices --bars 5m`, or `--ticks`. Settings: `vestpy.prices.stream`.
+"""
+
+from vestpy.prices.events import Bar, History, Quote, TapePrint
+from vestpy.prices.stream import CHART_INTERVALS, PriceStream, Setting, setting
+from vestpy.prices.watch import Watching, watch
+
+__all__ = ["CHART_INTERVALS", "Bar", "History", "PriceStream", "Quote", "Setting", "TapePrint", "Watching", "setting", "watch"]

@@ -11,6 +11,7 @@
         trader.wait_filled(waiting, 600)
 
 Events (`vestpy.trade.events`) report each step, and what Vest says about the account.
+`connect(limits, prices="5m")` adds Vest's live prices to them, "ticks" or bars: see `vestpy.prices`.
 """
 
 from vestpy.trade.connect import connect

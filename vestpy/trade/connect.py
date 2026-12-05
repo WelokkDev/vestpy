@@ -4,41 +4,29 @@ from __future__ import annotations
 
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
-from urllib.parse import urlsplit
 
-from vestpy.cdp import DEBUG_HOST, DEBUG_PORT, ORIGIN, Target, list_targets, on_vest
+from vestpy.cdp import DEBUG_PORT, list_targets
 from vestpy.markets import NQ, Market
-from vestpy.trade.events import Connected, Emitter, Event, Note, print_event
+from vestpy.trade.events import Connected, Emitter, Event, Note
 from vestpy.trade.feed import LiveFeed
-from vestpy.trade.form import OrderForm
 from vestpy.trade.health_watch import HealthWatch
+from vestpy.trade.page import find_tab, open_form
 from vestpy.trade.page_thread import PageThread
-from vestpy.trade.rules import Limits, Refused, trading
+from vestpy.trade.rules import Limits, Refused
 from vestpy.trade.trader import Trader
 
+__all__ = ["connect", "find_tab"]
+
 READY_S = 30.0
+HISTORY_WAIT_S = 10.0
 
 
-def find_tab(targets: list[Target], market: Market) -> Target:
-    """The one tab on this market's trade page. Two would be ambiguous, so it refuses."""
-    pages = trading(market).pages
-    found = [t for t in targets if on_vest(t.url) and urlsplit(t.url).path.rstrip("/") in pages]
-    if len(found) != 1:
-        raise Refused(f"expected one tab on {ORIGIN}{pages[0]}, found {len(found)}")
-    return found[0]
+def _then(first: Callable[[], None], second: Callable[[], None]) -> Callable[[], None]:
+    def both() -> None:
+        first()
+        second()
 
-
-def _open_form(port: int, url: str, cleanup: ExitStack) -> OrderForm:
-    """Start Playwright on the page's thread and find the tab: it may only be used from there."""
-    from playwright.sync_api import sync_playwright
-
-    playwright = sync_playwright().start()
-    cleanup.callback(playwright.stop)
-    browser = playwright.chromium.connect_over_cdp(f"http://{DEBUG_HOST}:{port}", no_defaults=True, is_local=True, timeout=10_000)
-    pages = [page for context in browser.contexts for page in context.pages if page.url == url]
-    if len(pages) != 1:
-        raise Refused(f"expected one page on that tab, found {len(pages)}")
-    return OrderForm(pages[0])
+    return both
 
 
 @contextmanager
@@ -48,27 +36,54 @@ def connect(
     live: bool = False,
     market: Market = NQ,
     port: int = DEBUG_PORT,
-    on_event: Callable[[Event], None] = print_event,
+    on_event: Callable[[Event], None] | None = None,
+    prices: str | None = None,
 ) -> Generator[Trader]:
     """Attach to your own logged-in tab and refresh it once.
 
     `on_event` hears every event, on vestpy's threads: see `vestpy.trade.events`. That
     includes HealthChanged, from a watch on `trader.health()`: see `vestpy.trade.health_watch`.
     Leaving drops a stop entry that is still waiting, and closes nothing.
+
+    `prices` turns on a price stream: "ticks", or bars such as "1s" or "5m" (see
+    `vestpy.prices`). For a chart interval it waits up to HISTORY_WAIT_S for the History.
+    Without `on_event`, ticks aren't printed: printing runs on the thread that keeps the bid/ask.
     """
-    emit = Emitter(on_event)
+    # Imported here: vestpy.prices imports vestpy.trade.
+    from vestpy.prices.keeper import TradesTab
+    from vestpy.prices.stream import PriceStream, setting
+
+    chosen = None if prices is None else setting(prices)  # fails before anything is touched
+    from vestpy.prices.events import print_but_ticks
+
+    emit = Emitter(print_but_ticks if on_event is None else on_event)
     target = find_tab(list_targets(port), market)
     page_thread = PageThread()
-    feed = LiveFeed(target, market, emit=emit, on_change=page_thread.wake)
+    stream = None if chosen is None else PriceStream(chosen, market, emit)
+    feed = LiveFeed(target, market, emit=emit, on_change=page_thread.wake, prices=stream)
     cleanup = ExitStack()
     page_thread.start()
     try:
-        form = page_thread.run(lambda: _open_form(port, target.url, cleanup))
+        form = page_thread.run(lambda: open_form(port, target.url, cleanup))
         feed.start()
         if feed.wait_for(lambda: feed.problem() is None or None, READY_S) is None:
             raise Refused(f"the page isn't ready: {feed.problem()}")
         page_thread.run(form.wait_loaded)
         trader = Trader(form, feed, limits, market, page_thread=page_thread, live=live, emit=emit)
+        if stream is not None:
+            emit(Note(f"prices: {stream.setting}"))
+        if stream is not None and feed.wait_for(lambda: stream.history_done or None, HISTORY_WAIT_S) is None:
+            interval = stream.setting.interval
+            emit(Note(
+                f"prices: no {interval} history yet: the page loads the chart's own interval (often 1m too),"
+                f" and the chart isn't on {interval}. Set it, and the history follows."
+            ))
+        if stream is not None and stream.needs_trades:
+            # not while an entry works: it shares the page's thread with the trigger watch
+            keeper = TradesTab(stream, form.show_trades, emit, may_click=lambda: not feed.book_off and trader.working is None)
+            page_thread.run(keeper.keep, doing="showing the Trades tab")
+            page_thread.idle = _then(page_thread.idle, keeper.keep)
+            page_thread.idle_doing = "the working entry, or the Trades tab"
         emit(Connected(page_thread.run(form.account), live))
         watch = HealthWatch(trader.health, emit)
         watch.start()
@@ -81,6 +96,7 @@ def connect(
             except Exception as e:  # don't hide why the caller is leaving
                 emit(Note(f"leaving didn't work ({type(e).__name__}: {e}); check the form on the page"))
     finally:
+        page_thread.idle = lambda: None
         try:
             page_thread.run(cleanup.close)
         finally:

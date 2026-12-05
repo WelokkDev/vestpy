@@ -189,6 +189,20 @@ def test_the_watch_tells_a_wait_once_it_lasts_and_its_end_at_once() -> None:
     assert _told(r) == ["health: ready", "health: waiting (the bid/ask is 8.0 s old)", "health: ready"]
 
 
+def test_the_first_look_is_told_as_it_is_and_then_held_as_usual() -> None:
+    r = Rig()
+    r.now += 3  # nothing has come for a while before the watch starts: prices only, in a quiet market
+    watch = _watch(r)
+    watch.check()
+    r.now += 1
+    watch.check()
+    hear(r.feed, book_msg(), "53.1")
+    watch.check()
+    r.now += 3  # a new wait is held again
+    watch.check()
+    assert _told(r) == ["health: waiting (the bid/ask is 3.0 s old)", "health: ready"]
+
+
 def test_each_waiting_reason_is_held_on_its_own() -> None:
     r = Rig()
     watch = _watch(r)

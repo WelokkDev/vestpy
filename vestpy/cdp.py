@@ -133,7 +133,7 @@ class TabReader(threading.Thread):
         self.target = target
         self._connect = connect
         self._stopping = threading.Event()
-        self.session: CdpSession | None = None  # once attached: `received` may send on it, from this thread only
+        self.session: CdpSession | None = None  # once attached; send on it from this thread only
 
     def stop(self) -> None:
         self._stopping.set()

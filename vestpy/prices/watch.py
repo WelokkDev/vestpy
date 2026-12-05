@@ -1,0 +1,111 @@
+"""Prices only, from the Vest tab open in Vest Chrome: no login, no orders, nothing written."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+
+from vestpy.cdp import DEBUG_PORT, list_targets
+from vestpy.markets import NQ, Market
+from vestpy.prices.keeper import TradesTab
+from vestpy.prices.stream import PriceStream, setting
+from vestpy.trade.events import Emitter, Event, Note, print_event
+from vestpy.trade.feed import LiveFeed
+from vestpy.trade.form import OrderForm
+from vestpy.trade.health import Health, Reason, assess
+from vestpy.trade.health_watch import HealthWatch
+from vestpy.trade.page import find_tab, open_form
+from vestpy.trade.page_thread import PageThread
+
+BUSY_AFTER_S = 10.0
+
+
+@dataclass(frozen=True, slots=True)
+class Watching:
+    stream: PriceStream
+    feed: LiveFeed
+    page_thread: PageThread | None  # None unless it clicks the Trades tab
+
+    def health(self) -> Health:
+        """The stream's reasons count in `state` here, and are in `prices` too. Takes no lock."""
+        vitals = self.feed.vitals()
+        page = self.page_thread
+        stopped = [] if page is None or page.running() else [Reason("page_stopped", "the page's thread isn't running")]
+        return assess(
+            [*stopped, *vitals.reasons(), *vitals.prices],
+            working=None,
+            book_age_s=vitals.book_age_s,
+            account_quiet_s=None,
+            busy=None if page is None else page.busy(),
+            busy_after_s=BUSY_AFTER_S,
+            prices=vitals.prices,
+        )
+
+    def ended(self) -> str | None:
+        """Why nothing more will come, or None."""
+        return self.feed.broken or self.stream.broken
+
+
+@contextmanager
+def watch(
+    prices: str,
+    *,
+    history: bool = False,
+    market: Market = NQ,
+    port: int = DEBUG_PORT,
+    on_event: Callable[[Event], None] = print_event,
+) -> Generator[Watching]:
+    """Watch `prices`: "ticks", or bars such as "1s" or "5m" (see `vestpy.prices.stream`).
+
+    `on_event` runs on vestpy's threads: keep it quick. `history` reloads the tab once, which
+    breaks a trader connected to the same tab.
+    """
+    chosen = setting(prices)
+    emit = Emitter(on_event)
+    target = find_tab(list_targets(port), market)
+    stream = PriceStream(chosen, market, emit, history=history)
+    page_thread = PageThread() if chosen.needs_trades else None
+    reload = not stream.history_done
+    feed = LiveFeed(
+        target, market, account=False, prices=stream, emit=emit, reload=reload,
+        on_change=(lambda: None) if page_thread is None else page_thread.wake,
+    )
+    cleanup = ExitStack()
+    form: OrderForm | None = None
+    try:
+        if page_thread is not None:
+            page_thread.start()
+            try:
+                form = page_thread.run(lambda: open_form(port, target.url, cleanup), doing="attaching Playwright")
+            except ImportError:
+                emit(Note("prices: Playwright isn't installed (uv sync --extra trade): keep the page's Trades tab showing yourself"))
+            except Exception as e:  # prices don't need Playwright
+                emit(Note(f"prices: can't drive the page ({type(e).__name__}: {e}): keep its Trades tab showing yourself"))
+        feed.start()
+        # Unlike connect, no waiting for a first price: a quiet market can send none for minutes.
+        emit(Note(f"prices: {chosen}, from {target.url}; nothing written anywhere"))
+        if reload:
+            emit(Note("prices: reloaded the tab, to read the candles its chart loads"))
+        if form is not None and page_thread is not None:
+            keeper = TradesTab(stream, form.show_trades, emit, may_click=lambda: not feed.book_off)
+            page_thread.run(keeper.keep, doing="showing the Trades tab")
+            page_thread.idle, page_thread.idle_doing = keeper.keep, "the Trades tab"
+        watching = Watching(stream, feed, page_thread)
+        health = HealthWatch(watching.health, emit)
+        health.start()
+        try:
+            yield watching
+        finally:
+            health.stop()
+    finally:
+        try:
+            if page_thread is not None and page_thread.running():
+                page_thread.idle = lambda: None  # an idle step runs after this job: not on a stopped Playwright
+                page_thread.run(cleanup.close)
+        finally:
+            if page_thread is not None:
+                page_thread.stop()
+            feed.stop()
+            if feed.ident is not None:
+                feed.join(5)

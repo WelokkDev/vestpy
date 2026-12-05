@@ -1,10 +1,10 @@
 """HealthChanged when `Trader.health()` changes: see `vestpy.trade.health` for what health says.
 
 `HealthWatch` looks every WATCH_EVERY_S, on its own thread, and emits HealthChanged when
-the state or its reasons change, never because a number grew. It tells a waiting reason only
-once it has lasted WAITING_HOLD_S, since in a quiet market the price can sit still for a
-few seconds; a broken reason, or one clearing, it tells at once. `health()` itself holds
-nothing back.
+the state or its reasons change (the price stream's too), never because a number grew. It
+tells a waiting reason only once it has lasted WAITING_HOLD_S, since in a quiet market the
+price can sit still for a few seconds; a broken reason, or one clearing, it tells at once.
+`health()` itself holds nothing back.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from vestpy.trade.events import Emitter, HealthChanged
-from vestpy.trade.health import Code, Health, State
+from vestpy.trade.health import Code, Health, Reason, State
 
 WATCH_EVERY_S = 1.0
 WAITING_HOLD_S = 5.0  # how long a waiting reason lasts before the watch tells it
@@ -24,7 +24,7 @@ WAITING_HOLD_S = 5.0  # how long a waiting reason lasts before the watch tells i
 
 class HealthWatch:
     """Looks at health every `every_s` on its own thread, and emits HealthChanged when the state
-    or its reasons change. The first look is always told.
+    or its reasons change. The first look is always told, as it is.
 
     A waiting reason counts only once every look for `hold_s` has seen it, so a price that sits
     still for a moment isn't news, alone or beside a wait already told. A broken reason counts
@@ -46,7 +46,7 @@ class HealthWatch:
         self._hold_s = hold_s
         self._clock = clock
         self._since: dict[Code, float] = {}  # each waiting reason, and since when every look has seen it
-        self._told: tuple[State, tuple[Code, ...]] | None = None
+        self._told: tuple[State, tuple[Code, ...], tuple[Code, ...]] | None = None
         self._stopping = threading.Event()
         self._thread = threading.Thread(target=self._run, name="vest-health", daemon=True)
 
@@ -56,7 +56,7 @@ class HealthWatch:
 
         def changed() -> HealthChanged | None:
             health = self._lasting(self._health())
-            seen = (health.state, health.codes)
+            seen = (health.state, health.codes, health.prices_codes)
             if seen == self._told:
                 return None
             self._told = seen
@@ -65,13 +65,21 @@ class HealthWatch:
         self._emit.emit_if(changed)
 
     def _lasting(self, health: Health) -> Health:
-        """`health` without the waiting reasons that haven't lasted `hold_s` yet."""
+        """`health` without the waiting reasons that haven't lasted `hold_s` yet. At the first look
+        nothing is held back."""
         now = self._clock()
-        self._since = {r.code: self._since.get(r.code, now) for r in health.reasons if r.state == "waiting"}
+        new = now - self._hold_s if self._told is None else now
+        waits = [r for r in (*health.reasons, *health.prices) if r.state == "waiting"]
+        self._since = {r.code: self._since.get(r.code, new) for r in waits}
+
+        def held(r: Reason) -> bool:
+            return r.state != "waiting" or now - self._since[r.code] >= self._hold_s
+
+        prices = tuple(r for r in health.prices if held(r))
         if health.state != "waiting":
-            return health
-        lasted = tuple(r for r in health.reasons if now - self._since[r.code] >= self._hold_s)
-        return replace(health, state="waiting" if lasted else "ready", reasons=lasted)
+            return replace(health, prices=prices)
+        lasted = tuple(r for r in health.reasons if held(r))
+        return replace(health, state="waiting" if lasted else "ready", reasons=lasted, prices=prices)
 
     def start(self) -> None:
         self._thread.start()

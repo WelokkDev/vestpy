@@ -62,7 +62,7 @@ def opt_decimal(d: Mapping[str, object], key: str) -> Decimal | None:
 
 
 def exact(value: object, what: str) -> Decimal:
-    """An amount sent as text, exactly, wherever it sits (a list's item, say)."""
+    """`decimal` for a value that isn't in a mapping."""
     return decimal({what: value}, what)
 
 

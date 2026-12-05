@@ -1,6 +1,6 @@
 """Everything worth knowing, as typed events: what the trader does, and what Vest reports.
 
-Pass a listener to `connect(on_event=...)`; the default prints each event. It is
+Pass a listener to `connect(on_event=...)`; the default prints every event but ticks. It is
 called on vestpy's own threads, one event at a time, and the trader waits for it:
 keep it quick, never let it block (a full queue), and never call the trader from it,
 except `health()`. Put the event on a queue and act on it from your own thread.

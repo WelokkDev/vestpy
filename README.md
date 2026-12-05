@@ -4,7 +4,7 @@
 > Python API can change without notice. Don't rely on it for live trading.
 
 [Vest Markets](https://next.vestmarkets.com) from Python, through a Vest page open in your
-own Chrome: record the prices it receives, and place orders by filling in its form.
+own Chrome: stream or record the prices it receives, and place orders by filling in its form.
 
 Unofficial, and not affiliated with Vest. Check Vest's terms before using it.
 
@@ -20,6 +20,7 @@ uv run python -m vestpy.chrome              # opens a separate Chrome window
 # open an NQ chart on next.vestmarkets.com in that window, then:
 uv run python -m vestpy.record --minutes 2  # record
 uv run python -m vestpy.record.show         # show what today's recordings hold
+uv run python -m vestpy.prices --bars 5m    # or --ticks: live prices in the terminal, nothing saved
 ```
 
 Recordings go to `~/.vestpy/drop`. To change that, copy `vestpy.example.toml` to
@@ -40,10 +41,43 @@ lines, damaged = read_drop(done.path)
 
 Vest's page sends prints only while its **Trades** tab is open, so leave it open.
 
+### Live prices
+
+Off unless asked for, and written nowhere. One setting picks what comes, as events:
+
+| Setting | Events | Needs on the page |
+|---|---|---|
+| `"ticks"` | `Quote` on every bid/ask change, `TapePrint` on every trade | Trades tab (clicked for you) |
+| `"1m"` `"5m"` … `"1d"` | `History` first (the ~500 candles the chart loads), then `Bar`: Vest's own chart candles, as the chart finishes them | The chart on that interval |
+| `"1s"` `"10s"` `"2m"` … | `Bar`: built from trades, whole intervals only | Trades tab (clicked for you) |
+
+```python
+from vestpy.prices import watch            # prices only: no login, no orders
+with watch("5m", on_event=inbox.put):
+    ...
+
+from vestpy.trade import connect           # or beside the trader
+with connect(limits, prices="5m", on_event=inbox.put) as trader:
+    ...
+```
+
+The history is read back from Chrome as the page loads, so nothing extra is asked of Vest.
+`connect` reloads the page anyway; `watch` does only with `history=True` (`--history` in the
+terminal), since a reload breaks a trader connected to the same tab. Vest has no history for
+bars built from trades.
+
+Health (`HealthChanged`, `trader.health()`) says when prices stop and why: the Trades tab
+closed (vestpy clicks it again, never while an entry is working), the chart on another
+interval (set it yourself), or the page left the trade page. The stream's own troubles sit
+apart, in `health.prices`, so they never hide the trader's. Listeners hear ticks on the
+thread that keeps the bid/ask, so queue them; `connect`'s default printer leaves them out. Vest's chart candles look built
+from the mid price, not from trades.
+
 ## Layout
 
 | | |
 |---|---|
+| `vestpy/prices/` | Live prices as events: ticks, chart candles, or bars built from trades |
 | `vestpy/record/` | Record prices to raw drop files, and read them back |
 | `vestpy/trade/` | Rules, the order form, the account feed and the trader |
 | `vestpy/` | What both use: Chrome, message formats, markets, paths |

@@ -1,7 +1,8 @@
 """A trader on a fake form and a real LiveFeed, with Vest's messages shaped as captured 2026-12-01.
 
-`Rig()` is a live trader on NQ with a fresh bid/ask and an open account socket. Its clocks are
-moved by hand: `now` for the feed, `page_now` for how long the page's thread has been on a step.
+`Rig()` is a live trader on NQ with a fresh bid/ask and an open account socket (and, with
+`prices=`, a price stream). Its clocks are moved by hand: `now` for the feed and the stream,
+`page_now` for how long the page's thread has been on a step.
 The tests that drive a trader share it; conftest.py stops each rig's page thread.
 """
 
@@ -16,6 +17,7 @@ from typing import Any
 
 from vestpy.cdp import Target
 from vestpy.markets import NQ
+from vestpy.prices.stream import PriceStream, setting
 from vestpy.trade import Entry, Limits, Trader
 from vestpy.trade.events import Emitter, Event
 from vestpy.trade.feed import LiveFeed
@@ -196,7 +198,14 @@ RIGS: list[Rig] = []
 
 
 class Rig:
-    def __init__(self, *, live: bool = True, limits: Limits = LIMITS, listener: Callable[[Event], None] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        live: bool = True,
+        limits: Limits = LIMITS,
+        listener: Callable[[Event], None] | None = None,
+        prices: str | None = None,
+    ) -> None:
         RIGS.append(self)
         self.now = 1000.0
         self.page_now = 1000.0  # its own clock, so moving `now` never makes a page call look stuck
@@ -204,7 +213,8 @@ class Rig:
         self.page.start()
         self.events: list[Event] = []
         self.emit = emit = Emitter(listener or self.events.append)
-        self.feed = LiveFeed(TAB, NQ, clock=lambda: self.now, emit=emit, on_change=self.page.wake)
+        self.stream = None if prices is None else PriceStream(setting(prices), NQ, emit, clock=lambda: self.now)
+        self.feed = LiveFeed(TAB, NQ, clock=lambda: self.now, emit=emit, on_change=self.page.wake, prices=self.stream)
         self.feed.received({"method": "Network.webSocketCreated",
                           "params": {"requestId": PRIVATE, "url": "wss://ws.hz.vestmarkets.com/ws/private"}})
         hear(self.feed, book_msg(), "53.1")

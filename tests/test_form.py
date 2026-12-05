@@ -628,8 +628,7 @@ def test_show_trades_selects_the_trades_tab_and_leaves_it_alone_after(show: Open
     ("document.querySelector('[data-testid=\"activity-tab-trades\"]').style.display = 'none'", "activity-tab-trades"),
 ], ids=["doesn't take", "missing", "hidden"])
 def test_show_trades_fails_fast_when_the_tab_is_missing_or_does_not_take(show: Open, change: str, why: str) -> None:
-    """It shares the page's thread with the trigger watch, so it must never hold it: the
-    order form's 1.5 s patience held a stop back 1.25 s (review, 2026-12-04)."""
+    """It shares the page's thread with the stop-trigger watch, so it must never wait."""
     vest = show()
     vest.js(change)
     form = OrderForm(vest.page)  # the real patience, 1.5 s: it must not be what bounds this
