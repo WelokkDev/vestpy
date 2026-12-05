@@ -94,7 +94,16 @@ def params(message: dict[str, object]) -> dict[str, object]:
 
 def received_text(message: dict[str, object]) -> tuple[str, str] | None:
     """A text frame the page received: its socket's id, and its payload."""
-    if message.get("method") != "Network.webSocketFrameReceived":
+    return _frame_text(message, "Network.webSocketFrameReceived")
+
+
+def sent_text(message: dict[str, object]) -> tuple[str, str] | None:
+    """A text frame the page sent: its socket's id, and its payload."""
+    return _frame_text(message, "Network.webSocketFrameSent")
+
+
+def _frame_text(message: dict[str, object], method: str) -> tuple[str, str] | None:
+    if message.get("method") != method:
         return None
     p = params(message)
     response = child(p, "response")
@@ -124,6 +133,7 @@ class TabReader(threading.Thread):
         self.target = target
         self._connect = connect
         self._stopping = threading.Event()
+        self.session: CdpSession | None = None  # once attached: `received` may send on it, from this thread only
 
     def stop(self) -> None:
         self._stopping.set()
@@ -144,6 +154,7 @@ class TabReader(threading.Thread):
         except Exception as e:
             self.ended(f"could not attach: {e}")
             return
+        self.session = session
         try:
             for command in self.commands:
                 session.send(command)

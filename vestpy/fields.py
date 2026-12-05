@@ -61,6 +61,11 @@ def opt_decimal(d: Mapping[str, object], key: str) -> Decimal | None:
     return None if d.get(key) is None else decimal(d, key)
 
 
+def exact(value: object, what: str) -> Decimal:
+    """An amount sent as text, exactly, wherever it sits (a list's item, say)."""
+    return decimal({what: value}, what)
+
+
 def as_float(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
