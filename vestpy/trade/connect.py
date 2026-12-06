@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 
+from vestpy.awake import KeepAwake
 from vestpy.cdp import DEBUG_PORT, list_targets
 from vestpy.markets import NQ, Market
 from vestpy.trade.events import Connected, Emitter, Event, Note
@@ -45,6 +46,9 @@ def connect(
     includes HealthChanged, from a watch on `trader.health()`: see `vestpy.trade.health_watch`.
     Leaving drops a stop entry that is still waiting, and closes nothing.
 
+    While connected it keeps the computer from idle-sleeping on macOS or Windows
+    (`vestpy.awake`), and `Connected` says whether it could.
+
     `prices` turns on a price stream: "ticks", or bars such as "1s" or "5m" (see
     `vestpy.prices`). For a chart interval it waits up to HISTORY_WAIT_S for the History.
     Without `on_event`, ticks aren't printed: printing runs on the thread that keeps the bid/ask.
@@ -62,8 +66,10 @@ def connect(
     stream = None if chosen is None else PriceStream(chosen, market, emit)
     feed = LiveFeed(target, market, emit=emit, on_change=page_thread.wake, prices=stream)
     cleanup = ExitStack()
+    awake = KeepAwake(lambda words: emit(Note(words)))
     page_thread.start()
     try:
+        awake.start()
         form = page_thread.run(lambda: open_form(port, target.url, cleanup))
         feed.start()
         if feed.wait_for(lambda: feed.problem() is None or None, READY_S) is None:
@@ -84,7 +90,7 @@ def connect(
             page_thread.run(keeper.keep, doing="showing the Trades tab")
             page_thread.idle = _then(page_thread.idle, keeper.keep)
             page_thread.idle_doing = "the working entry, or the Trades tab"
-        emit(Connected(page_thread.run(form.account), live))
+        emit(Connected(page_thread.run(form.account), live, awake.holding))
         watch = HealthWatch(trader.health, emit)
         watch.start()
         try:
@@ -100,7 +106,10 @@ def connect(
         try:
             page_thread.run(cleanup.close)
         finally:
-            page_thread.stop()
-            feed.stop()
-            if feed.ident is not None:
-                feed.join(5)
+            try:
+                page_thread.stop()
+                feed.stop()
+                if feed.ident is not None:
+                    feed.join(5)
+            finally:
+                awake.stop()

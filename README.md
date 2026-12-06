@@ -95,6 +95,12 @@ from the mid price, not from trades.
   and anything unexplained halts it. It can still lose money.
 - Vest has no stop entries, so vestpy holds them and clicks at the trigger. Until
   then nothing is on Vest: if your program or Chrome stops, the entry is missed.
+- A computer that sleeps drops the page's connections: nothing is watched or
+  clicked until it wakes, and the trader can't carry on after. So on macOS and
+  Windows `connect()` keeps it from idle-sleeping, as `caffeinate -i` does on a
+  Mac (the display may still turn off). Closing the lid still sleeps a Mac: keep
+  it open, and plugged in. A Windows laptop sleeps on a closed lid too, unless
+  Power Options say "When I close the lid: Do nothing".
 
 ## Development
 

@@ -38,9 +38,11 @@ class Event:
 class Connected(Event):
     account: str
     live: bool
+    awake: bool
 
     def __str__(self) -> str:
-        return f"connected to {self.account} ({'LIVE' if self.live else 'dry run'})"
+        said = f"connected to {self.account} ({'LIVE' if self.live else 'dry run'})"
+        return f"{said}, keeping the computer awake" if self.awake else f"{said}; the computer may sleep"
 
 
 @dataclass(frozen=True, slots=True)
