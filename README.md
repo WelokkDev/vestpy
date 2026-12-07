@@ -80,9 +80,10 @@ When the page reconnects, what went unheard is filled where Vest keeps it, and t
 doesn't. Chart candles missed while the chart's channel was off come as one `Filled`, from
 the chart's next candle download; the candles after them wait for it, so bars stay in order.
 If the page doesn't load the chart's candles again by itself within 5 s, `connect` refreshes
-the tab once, never while an entry is working and only once the account is checked; candles
-still not loaded within a minute are told as `Missing`, and the bars carry on. `watch` never
-refreshes: it tells the hole as `Missing` after 5 s. Trades, and bars built from them, can't
+the tab once, only once the account is checked; candles still not loaded within a minute are
+told as `Missing`, and the bars carry on. It never refreshes with an entry working, a position
+or order open, or the trader halted, and `watch` never refreshes: then the hole is told as
+`Missing` after 5 s. Trades, and bars built from them, can't
 be had again: they come as `Missing`, naming the span that went unheard.
 
 Health (`HealthChanged`, `trader.health()`) says when prices stop and why: the Trades tab
@@ -113,7 +114,11 @@ from the mid price, not from trades.
   out afterwards. Nothing is sent without `live=True`, every entry carries a stop,
   and anything unexplained halts it. It can still lose money.
 - Vest has no stop entries, so vestpy holds them and clicks at the trigger. Until
-  then nothing is on Vest: if your program or Chrome stops, the entry is missed.
+  then nothing is on Vest: if your program or Chrome stops, the entry is missed. If
+  the page reconnects meanwhile, the entry waits; once the account is checked, a fresh
+  price past the trigger drops it, never sent late (`Passed`), and one short of it
+  keeps it armed (`StillArmed`). A trigger crossed and crossed back while the page was
+  disconnected can't be seen.
 - A computer that sleeps drops the page's connections: nothing is watched or
   clicked until it wakes, and the trader can't carry on after. So on macOS and
   Windows `connect()` keeps it from idle-sleeping, as `caffeinate -i` does on a

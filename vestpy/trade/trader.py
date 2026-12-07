@@ -27,9 +27,10 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from decimal import Decimal
-from typing import Concatenate, NoReturn
+from typing import Concatenate, Literal, NoReturn
 
 from vestpy.markets import Market
+from vestpy.messages import TopOfBook
 from vestpy.trade.account import STOP_LOSS, TAKE_PROFIT, Order, Position
 from vestpy.trade.events import (
     Armed,
@@ -39,6 +40,7 @@ from vestpy.trade.events import (
     Halt,
     Note,
     Sent,
+    StillArmed,
     Triggered,
     in_listener,
     print_event,
@@ -51,6 +53,7 @@ from vestpy.trade.resync import Verdict
 from vestpy.trade.rules import (
     Entry,
     Limits,
+    Passed,
     Refused,
     Side,
     Ticket,
@@ -115,6 +118,7 @@ class Trader:
         self.halted: str | None = None
         self._numbers = itertools.count(1)
         self._working: Ticket | None = None  # set only on the page's thread; `health` reads it from any
+        self._reconnects_seen = 0  # the feed's reconnects the waiting stop entry has been judged against
         self._outcomes: dict[int, Ticket | Exception] = {}
         self._done = threading.Condition()
         self._left = False
@@ -250,9 +254,24 @@ class Trader:
         return self._enter(Entry(side, size, sl, tp, None, "FOK"))
 
     @_on_page
-    def limit(self, side: Side, size: Decimal, price: Decimal, *, sl: Decimal, tp: Decimal | None = None) -> Ticket:
-        """Post-only (ALO): Vest rejects it rather than let it fill on arrival. Then see `wait_filled`."""
-        return self._enter(Entry(side, size, sl, tp, price, "ALO"))
+    def limit(
+        self,
+        side: Side,
+        size: Decimal,
+        price: Decimal,
+        *,
+        sl: Decimal,
+        tp: Decimal | None = None,
+        tif: Literal["ALO", "GTC"] = "ALO",
+        keep_part: bool = False,
+    ) -> Ticket:
+        """ALO (post-only): Vest rejects it rather than let it fill on arrival. GTC: it fills at once
+        at `price` or better, or rests there. Then see `wait_filled`.
+
+        A part fill is closed and halts, unless `keep_part`: then the part is kept once its stop is
+        active, and the rest of the order is cancelled.
+        """
+        return self._enter(Entry(side, size, sl, tp, price, tif, keep_part=keep_part))
 
     @_on_page
     def stop(self, side: Side, size: Decimal, trigger: Decimal, *, sl: Decimal, tp: Decimal | None = None) -> Ticket:
@@ -261,19 +280,33 @@ class Trader:
         Until then the form on the page stays filled, one click from a real order, in a
         dry run too. The ticket's worst loss assumes a fill at the trigger; it is checked
         again with the real price before the click.
+
+        If the page reconnects before then, the first fresh price once the account is checked
+        decides: past the trigger, the entry is dropped and `wait_filled` raises `Passed`; short
+        of it, it stays armed (`StillArmed`). A trigger crossed and crossed back while the page
+        was disconnected can't be seen.
         """
         return self._arm(Entry(side, size, sl, tp, None, "FOK", trigger))
 
     @_on_page
     def stop_limit(
-        self, side: Side, size: Decimal, trigger: Decimal, limit: Decimal, *, sl: Decimal, tp: Decimal | None = None
+        self,
+        side: Side,
+        size: Decimal,
+        trigger: Decimal,
+        limit: Decimal,
+        *,
+        sl: Decimal,
+        tp: Decimal | None = None,
+        keep_part: bool = False,
     ) -> Ticket:
         """At the trigger, send a limit (GTC) at `limit`, at or past the trigger.
 
         It fills at once at `limit` or better, or rests there. A fill of part of the
-        size is closed, and halts.
+        size is closed, and halts, unless `keep_part`: then the part is kept once its
+        stop is active, and the rest of the order is cancelled.
         """
-        return self._arm(Entry(side, size, sl, tp, limit, "GTC", trigger))
+        return self._arm(Entry(side, size, sl, tp, limit, "GTC", trigger, keep_part=keep_part))
 
     def _enter(self, entry: Entry) -> Ticket:
         self._refuse_if_busy()
@@ -292,6 +325,7 @@ class Trader:
         ticket = self._fill(entry, next(self._numbers))
         self._refuse_if_abandoned()
         self._working = ticket
+        self._reconnects_seen = self._feed.resyncs
         self._emit(Armed(ticket))
         return ticket
 
@@ -370,12 +404,30 @@ class Trader:
         order = self._feed.look(lambda: state.orders[order.order_id])
         if order.never_filled and not order.executed:
             raise Rejected(f"{order.status} ({self._page_says()})")
-        if not final(order) or (order.executed != entry.size and not order.resting):
+        if entry.keep_part and 0 < order.executed < entry.size:
+            order = self._cancel_rest(order)
+        kept = entry.keep_part and order.ended and order.executed > 0
+        if not final(order) or (order.executed != entry.size and not order.resting and not kept):
             raise RuntimeError(f"the entry is {order.status} with {order.executed} of {entry.size} filled")
         if self._feed.wait_for(lambda: self._protected(order, entry) or None, self._wait_s) is None:
             raise RuntimeError(f"the entry is {order.status}, but its stop isn't confirmed")
         position = self._feed.look(lambda: state.positions.get(order.position_id))
         return replace(ticket, order=order, position=position)
+
+    def _cancel_rest(self, order: Order) -> Order:
+        """Cancel what is left of a part-filled entry still in the book. Returns it ended."""
+        if order.ended:
+            return order
+
+        def ended() -> Order | None:
+            now = self._feed.state.orders.get(order.order_id)
+            return now if now is not None and now.ended else None
+
+        done = self._press("cancel the rest of a part-filled entry", lambda: self._form.press_cancel(order.order_id), ended)
+        if done is None:
+            raise RuntimeError("the rest of a part-filled entry wasn't cancelled")
+        self._emit(Note(f"kept {done.executed} of {done.quantity}; the rest was cancelled"))
+        return done
 
     def _protected(self, order: Order, entry: Entry) -> bool:
         """Vest holds the entry's stop (and target) at market: active, or set to activate while it rests."""
@@ -502,12 +554,16 @@ class Trader:
         if self._feed.broken is not None:
             self._disarm(armed, self._feed.broken)
             return
-        if self._feed.reconnecting:
-            self._disarm(armed, "the page lost its account socket")
-            return
         book = self._feed.look(lambda: None if self._feed.problem() else self._feed.book)
-        if book is None or not reached(armed.entry, book):
-            return  # an old price never triggers
+        if book is None:
+            return  # an old price never triggers, and none is fresh while the page reconnects
+        if self._feed.resyncs != self._reconnects_seen:
+            self._reconnects_seen = self._feed.resyncs
+            if (kept := self._after_reconnect(armed, book)) is None:
+                return
+            armed = kept
+        if not reached(armed.entry, book):
+            return
         self._working = None
         self._emit(Triggered(armed, str(watched(armed.entry, book))))
         entry = armed.entry.triggered()
@@ -531,6 +587,26 @@ class Trader:
             self._record_outcome(ticket, e)
             raise
 
+    def _after_reconnect(self, armed: Ticket, book: TopOfBook) -> Ticket | None:
+        """Judge the armed entry on the first fresh price after a reconnect (see `stop`), filling
+        its form again if the page lost it."""
+        price = watched(armed.entry, book)
+        if reached(armed.entry, book):
+            why = f"the price passed its trigger while the page was disconnected: {price} now, trigger {armed.entry.trigger}"
+            self._disarm(armed, why, Passed(f"disarmed: {why}"))
+            return None
+        try:
+            self._check_form(armed.entry)
+        except Exception:
+            try:
+                armed = self._fill(armed.entry, armed.number)
+            except Exception as e:
+                self._disarm(armed, f"its form couldn't be filled again after the reconnect ({type(e).__name__}: {e})")
+                return None
+            self._working = armed
+        self._emit(StillArmed(armed, str(price)))
+        return armed
+
     def _watch_fill(self, ticket: Ticket) -> None:
         order_id = ticket.order.order_id if ticket.order else ""
         if (problem := self._feed.account_problem()) is not None:  # a fill would go unseen
@@ -549,21 +625,34 @@ class Trader:
 
     @_on_page
     def cancel(self, order_id: str) -> Order | None:
-        """Cancel a resting order. If any of it filled first, that position is closed too."""
+        """Cancel a resting order. If any of it filled first, that position is closed too, unless the
+        order is the working entry's and it keeps a part fill: then what filled is kept, with its stop."""
 
         def ended() -> Order | None:
             order = self._feed.state.orders.get(order_id)
             return order if order is not None and order.ended else None
 
         order = self._press("cancel the order", lambda: self._form.press_cancel(order_id), ended)
+        working = self._working
         if order is not None and order.executed:
+            if working is not None and working.order is not None and working.order.order_id == order_id:
+                if working.entry.keep_part and self._feed.wait_for(lambda: self._protected(order, working.entry) or None, self._wait_s):
+                    self._keep(working, order)
+                    return order
             self._close_if_open(order.position_id)
             self._halt(f"{order.executed} filled before the cancel, and was closed")
-        working = self._working
         if order is not None and working is not None and working.order is not None and working.order.order_id == order_id:
             self._working = None
             self._record_outcome(working, Rejected("cancelled"))
         return order
+
+    def _keep(self, working: Ticket, order: Order) -> None:
+        self._working = None
+        position = self._feed.look(lambda: self._feed.state.positions.get(order.position_id))
+        kept = replace(working, order=order, position=position)
+        self._emit(Note(f"kept {order.executed} of {order.quantity} that filled before the cancel"))
+        self._emit(Confirmed(kept))
+        self._record_outcome(kept, kept)
 
     @_on_page
     def close(self, position_id: str) -> Position | None:

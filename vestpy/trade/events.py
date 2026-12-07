@@ -56,6 +56,17 @@ class Armed(Event):
 
 
 @dataclass(frozen=True, slots=True)
+class StillArmed(Event):
+    """A stop entry kept through the page reconnecting: the price it watches came back short of its trigger."""
+
+    ticket: Ticket
+    price: str  # the ask (buy) or bid (sell) once the page was back
+
+    def __str__(self) -> str:
+        return f"still armed after the reconnect, the price at {self.price}: {self.ticket}"
+
+
+@dataclass(frozen=True, slots=True)
 class Triggered(Event):
     ticket: Ticket
     price: str  # the ask (buy) or bid (sell) that reached the trigger

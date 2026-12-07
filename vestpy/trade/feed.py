@@ -35,6 +35,7 @@ from vestpy.cdp import (
     CdpSession,
     TabReader,
     Target,
+    child,
     connect_session,
     params,
     received_text,
@@ -65,7 +66,7 @@ if TYPE_CHECKING:
 PRIVATE_PATH = "/ws/private"
 QUIET_AFTER_S = 45.0  # the page pings the private socket every 30 s
 BOOK_MAX_AGE_S = 2.0
-RECONNECT_S = 300.0  # the page took up to 55 s after the network came back, in two drills
+RECONNECT_S = 300.0  # the page can take about a minute to reconnect once the network is back
 ACCOUNT: frozenset[Code] = frozenset({"feed_broken", "no_account", "account_quiet", "reconnecting"})
 
 
@@ -214,6 +215,8 @@ class LiveFeed(TabReader):
             elif socket == self._back:
                 self._back = self._pending = None  # a try that failed: the page tries again
             self._channels_changed(self._channels.closed(socket))
+        elif method == "Page.frameNavigated" and "parentId" not in child(p, "frame"):
+            self._channels_changed(self._channels.reset())
         elif (sent := sent_text(message)) is not None:
             self._channels_changed(self._channels.sent(*sent))
         elif (frame := received_text(message)) is not None:

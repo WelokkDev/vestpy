@@ -5,6 +5,7 @@
   `may_click` says no, and looks at most every KEEP_EVERY_S.
 - `ChartRefresh`: refresh the tab once when chart candles were missed and the page hasn't loaded
   them again by itself, so the reloaded chart downloads them (`PriceStream.wants_refresh`).
+  Never while the tab is `in_use`: then it tells the stream no refresh is coming.
 """
 
 from __future__ import annotations
@@ -66,15 +67,22 @@ class ChartRefresh:
         emit: Callable[[Event], None],
         *,
         may_refresh: Callable[[], bool] = lambda: True,
+        in_use: Callable[[], bool] = lambda: False,
     ) -> None:
+        """`may_refresh` says no for what clears by itself, and is asked again; `in_use` rules
+        the refresh out for the candles held now."""
         self._stream = stream
         self._refresh = refresh
         self._emit = emit
         self._may_refresh = may_refresh
+        self._in_use = in_use
 
     def keep(self) -> None:
         stream = self._stream
         if not stream.wants_refresh() or not self._may_refresh():
+            return
+        if self._in_use():
+            stream.wont_refresh()
             return
         stream.refreshing()
         self._emit(Note("prices: refreshing the tab, so the chart loads the candles it missed while disconnected"))

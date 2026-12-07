@@ -16,7 +16,7 @@ Events (`vestpy.trade.events`) report each step, and what Vest says about the ac
 
 from vestpy.trade.connect import connect
 from vestpy.trade.health import Health
-from vestpy.trade.rules import Entry, Limits, Refused, Ticket
+from vestpy.trade.rules import Entry, Limits, Passed, Refused, Ticket
 from vestpy.trade.trader import Halted, Rejected, Trader
 
-__all__ = ["Entry", "Halted", "Health", "Limits", "Refused", "Rejected", "Ticket", "Trader", "connect"]
+__all__ = ["Entry", "Halted", "Health", "Limits", "Passed", "Refused", "Rejected", "Ticket", "Trader", "connect"]

@@ -1,5 +1,5 @@
 """The page reconnecting its account socket: the feed waits, then checks the account against
-what Vest lists, in the order the page did it on 2026-12-06 with Wi-Fi off and back on."""
+what Vest lists, in the order the page does it."""
 
 from __future__ import annotations
 
@@ -7,15 +7,17 @@ import itertools
 import json
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 
 import pytest
 from rig import FILLED, PLACED, PRIVATE, Rig, arm_stop, book_msg, hear
 
-from vestpy.trade import Halted, Refused
-from vestpy.trade.events import Disarmed, Resynced
+from vestpy.trade import Entry, Halted, Passed, Refused
+from vestpy.trade.events import Disarmed, Resynced, StillArmed, Triggered
 from vestpy.trade.feed import RECONNECT_S
+from vestpy.trade.form import FormError
 from vestpy.trade.resync import GONE, listed_positions, resting_orders
 
 GATEWAY = "https://api-gateway.hz.vestmarkets.com"
@@ -213,13 +215,14 @@ def test_no_socket_back_within_the_limit_breaks_the_feed() -> None:
     assert r.feed.broken == "the page didn't get its account socket back within 5 min"
 
 
-def test_while_reconnecting_nothing_is_done_and_an_armed_stop_is_dropped() -> None:
+def test_while_reconnecting_nothing_is_done_and_an_armed_stop_waits() -> None:
     r = holding()
     armed = Rig()
-    arm_stop(armed)
+    t = arm_stop(armed)
     socket(armed, PRIVATE, opened=False)
-    until(lambda: armed.trader.working is None)
-    assert [e.why for e in armed.events if isinstance(e, Disarmed)] == ["the page lost its account socket"]
+    time.sleep(0.2)  # the watch has had its turns
+    assert armed.trader.working == t and not [e for e in armed.events if isinstance(e, Disarmed)]
+    assert armed.trader.health().working == t
 
     socket(r, PRIVATE, opened=False)
     for act in (lambda: r.trader.close("p1"), r.trader.flatten, lambda: r.trader.cancel("o1"), r.buy):
@@ -324,3 +327,118 @@ def test_a_position_found_twice_counts_though_its_pnl_and_fee_moved() -> None:
     reloads(r, held(pnl="0.41", fee="0.000102"))
     until(lambda: not r.feed.reconnecting)
     assert r.feed.state.positions["p1"].pnl == Decimal("0.41")  # the latest reload's
+
+
+def back(r: Rig, bid: str, ask: str, *, then: Callable[[], None] = lambda: None) -> None:
+    """The page loses its account socket for a minute, gets one back, the account checks out,
+    then `then`, and a fresh bid/ask comes."""
+    socket(r, PRIVATE, opened=False)
+    r.now += 60
+    socket(r, "9.1", opened=True)
+    reloads(r, FLAT)
+    then()
+    hear(r.feed, book_msg(bid, ask), "53.1")
+
+
+def disarmed(r: Rig) -> list[str]:
+    return [e.why for e in r.events if isinstance(e, Disarmed)]
+
+
+def test_a_stop_still_short_of_its_trigger_after_a_reconnect_stays_armed_and_fires_later() -> None:
+    r = Rig()
+    r.form.on_submit = [PLACED, FILLED]
+    t = arm_stop(r)
+    back(r, "27214", "27215")
+    until(lambda: any(isinstance(e, StillArmed) for e in r.events))
+    [kept] = [e for e in r.events if isinstance(e, StillArmed)]
+    assert kept.price == "27215" and kept.ticket.number == t.number and r.trader.working is not None
+    assert r.form.did.count("fill") == 1  # its form was still filled
+    hear(r.feed, book_msg("27219.5", "27220"), "53.1")
+    got = r.trader.wait_filled(t, 2)
+    assert got is not None and got.order is not None and r.submitted() == 1 and disarmed(r) == []
+
+
+def test_a_stop_whose_trigger_was_passed_while_disconnected_is_dropped_never_sent_late() -> None:
+    r = Rig()
+    t = arm_stop(r)
+    back(r, "27224.5", "27225")
+    with pytest.raises(Passed, match="passed its trigger while the page was disconnected: 27225 now, trigger 27220"):
+        r.trader.wait_filled(t, 2)
+    assert r.submitted() == 0 and r.trader.working is None
+    assert not [e for e in r.events if isinstance(e, (Triggered, StillArmed))]
+
+
+def test_a_price_at_the_trigger_heard_while_the_account_is_checked_never_fires_it() -> None:
+    r = Rig()
+    t = arm_stop(r)
+    socket(r, PRIVATE, opened=False)  # the account socket only: prices keep coming
+    hear(r.feed, book_msg("27219.5", "27220"), "53.1")
+    time.sleep(0.2)
+    assert r.submitted() == 0 and r.trader.working == t
+    socket(r, "9.1", opened=True)
+    reloads(r, FLAT)
+    with pytest.raises(Passed):
+        r.trader.wait_filled(t, 2)
+    assert r.submitted() == 0
+
+
+def test_a_stop_whose_form_the_page_lost_is_filled_again() -> None:
+    r = Rig()
+    t = arm_stop(r)
+    fields = r.form.fields
+    assert fields is not None
+
+    def page_reloaded() -> None:
+        r.form.fields = replace(fields, size=None)
+
+    back(r, "27214", "27215", then=page_reloaded)
+    until(lambda: any(isinstance(e, StillArmed) for e in r.events))
+    assert r.form.did.count("fill") == 2 and r.trader.working is not None and r.trader.working.number == t.number
+    assert r.form.fields is not None and r.form.fields.size == t.entry.size
+
+
+def test_a_stop_whose_form_cant_be_filled_again_is_dropped() -> None:
+    r = Rig()
+    t = arm_stop(r)
+    fields = r.form.fields
+    assert fields is not None
+
+    def refuse(_entry: object, _unit: str) -> None:
+        raise FormError("expected one 'size-input' on the page, found 0")
+
+    def page_broke() -> None:
+        r.form.fields = replace(fields, size=None)
+        r.form.fill = refuse  # type: ignore[method-assign]
+
+    back(r, "27214", "27215", then=page_broke)
+    with pytest.raises(Refused, match="its form couldn't be filled again after the reconnect"):
+        r.trader.wait_filled(t, 2)
+    assert r.submitted() == 0
+
+
+def test_an_armed_stop_is_dropped_when_the_page_never_gets_its_socket_back() -> None:
+    r = Rig()
+    t = arm_stop(r)
+    socket(r, PRIVATE, opened=False)
+    r.now += RECONNECT_S + 1
+    r.feed.idle(Chrome())
+    with pytest.raises(Refused, match="didn't get its account socket back"):
+        r.trader.wait_filled(t, 2)
+
+
+def test_a_reconnect_before_a_stop_was_armed_is_never_held_against_it() -> None:
+    r = Rig()
+    r.form.on_submit = [PLACED, FILLED]
+    back(r, "27214", "27215")  # the page reconnected while flat
+    until(lambda: r.feed.resyncs == 1 and r.trader.health().state == "ready")
+    fill = r.form.fill
+
+    def fill_as_the_price_gets_there(entry: Entry, unit: str) -> None:
+        fill(entry, unit)
+        hear(r.feed, book_msg("27219.5", "27220"), "53.1")  # reached while the form fills: it fires next
+
+    r.form.fill = fill_as_the_price_gets_there  # type: ignore[method-assign]
+    t = arm_stop(r)
+    got = r.trader.wait_filled(t, 2)
+    assert got is not None and got.order is not None and r.submitted() == 1
+    assert not [e for e in r.events if isinstance(e, StillArmed)]

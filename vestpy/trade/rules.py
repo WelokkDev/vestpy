@@ -18,6 +18,11 @@ class Refused(Exception):
     """Not sent: the order or the page failed a check."""
 
 
+class Passed(Refused):
+    """Not sent: the price passed the stop entry's trigger while the page was disconnected, and
+    vestpy never sends one late."""
+
+
 @dataclass(frozen=True, slots=True)
 class Limits:
     """No defaults: every limit is a decision."""
@@ -38,6 +43,9 @@ class Entry:
 
     With a trigger it is a stop entry: nothing goes to Vest until the price reaches
     the trigger, and then the same entry is sent without it.
+
+    `keep_part` (limits only): a part fill is kept, with its stop active, and the
+    rest of the order is cancelled. Without it a part fill is closed.
     """
 
     side: Side
@@ -47,6 +55,11 @@ class Entry:
     price: Decimal | None  # the limit price; None for a market order
     tif: str
     trigger: Decimal | None = None
+    keep_part: bool = False
+
+    def __post_init__(self) -> None:
+        if self.keep_part and self.price is None:
+            raise ValueError("keep_part is for limit orders: a market entry fills in full or not at all")
 
     @property
     def order_type(self) -> str:
@@ -62,7 +75,8 @@ class Entry:
         else:
             kind = f"stop at {self.trigger}" + ("" if self.price is None else f", limit {self.price}")
         target = "" if self.tp is None else f", TP {self.tp}"
-        return f"{self.side} {self.size} {kind} {self.tif}, SL {self.sl}{target}"
+        part = ", keeps a part fill" if self.keep_part else ""
+        return f"{self.side} {self.size} {kind} {self.tif}, SL {self.sl}{target}{part}"
 
 
 @dataclass(frozen=True, slots=True)

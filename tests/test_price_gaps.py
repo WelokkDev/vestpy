@@ -8,7 +8,8 @@ import threading
 from decimal import Decimal
 from typing import Any
 
-from rig import PRIVATE, TAB, Rig, book_msg, hear
+import pytest
+from rig import CLOSED, FILLED, PLACED, PRIVATE, TAB, Rig, arm_stop, book_msg, hear
 from test_prices import (
     BOOK,
     KLINES_1M,
@@ -27,11 +28,11 @@ from test_reconnect import FLAT, reloads, socket
 
 from vestpy.markets import NQ
 from vestpy.messages import parse_kline, parse_kline_rows
-from vestpy.prices import Bar, Filled, Missing, PriceStream, setting
+from vestpy.prices import Bar, Filled, Missing, PriceStream, TapePrint, setting
 from vestpy.prices.bars import SHORT_DOWNLOAD, ChartBars
 from vestpy.prices.keeper import ChartRefresh
 from vestpy.prices.stream import FILL_WAIT_S, REFRESH_AFTER_S
-from vestpy.trade.connect import _refresh  # pyright: ignore[reportPrivateUsage]
+from vestpy.trade.connect import _in_use, _refresh  # pyright: ignore[reportPrivateUsage]
 from vestpy.trade.events import Event, Note
 from vestpy.trade.feed import LiveFeed
 from vestpy.trade.form import FormError
@@ -127,7 +128,27 @@ def test_a_download_with_nothing_missed_changes_nothing() -> None:
 # Through the feed: the page's public socket replaced
 
 
-def reconnected(events: list[Event], *, refreshes: bool = False, now: list[float] | None = None) -> LiveFeed:
+HOWS = ["closed first", "subscribed first", "reloaded"]
+
+
+def replace_socket(feed: LiveFeed, how: str, *channels: str) -> None:
+    """The page swaps its public socket for BACK and subscribes `channels` there: after Chrome
+    reports the old one closed, before it does, or by reloading, when Chrome never does."""
+    closed: dict[str, object] = {"method": "Network.webSocketClosed", "params": {"requestId": PUBLIC}}
+    if how == "closed first":
+        feed.received(closed)
+        sent(feed, "SUBSCRIBE", *channels, socket=BACK)
+    elif how == "subscribed first":
+        sent(feed, "SUBSCRIBE", *channels, socket=BACK)
+        feed.received(closed)
+    else:
+        feed.received({"method": "Page.frameNavigated", "params": {"frame": {"id": "main", "url": TAB.url}}})
+        sent(feed, "SUBSCRIBE", *channels, socket=BACK)
+
+
+def reconnected(
+    events: list[Event], *, refreshes: bool = False, now: list[float] | None = None, how: str = "closed first"
+) -> LiveFeed:
     """A 1m stream with its history (0) and a live bar (60 000); then the page's public socket
     is replaced while 120 000 and 180 000 finish, and comes back with 240 000 finished."""
     clock = now or [1000.0]
@@ -137,8 +158,7 @@ def reconnected(events: list[Event], *, refreshes: bool = False, now: list[float
     sent(feed, "SUBSCRIBE", KLINE)
     page_loads_candles(feed, KLINES_1M, klines_body(0, 60_000))
     hear(feed, chart_msg(60_000, 120_000), PUBLIC)
-    feed.received({"method": "Network.webSocketClosed", "params": {"requestId": PUBLIC}})
-    sent(feed, "SUBSCRIBE", KLINE, socket=BACK)
+    replace_socket(feed, how, KLINE)
     hear(feed, chart_msg(240_000, 300_000), BACK)
     return feed
 
@@ -148,9 +168,10 @@ def wait(feed: LiveFeed, now: list[float], s: float) -> None:
     feed.idle(FakeChrome())
 
 
-def test_the_pages_own_candle_download_after_a_reconnect_fills_the_hole() -> None:
+@pytest.mark.parametrize("how", HOWS)
+def test_the_pages_own_candle_download_after_a_reconnect_fills_the_hole(how: str) -> None:
     events: list[Event] = []
-    feed = reconnected(events)
+    feed = reconnected(events, how=how)
     assert [r.code for r in feed.vitals().prices] == ["filling"]
     page_loads_candles(feed, KLINES_1M, klines_body(*range(0, 360_000, 60_000)), request="r2")
     hear(feed, chart_msg(300_000, 360_000), BACK)
@@ -203,31 +224,48 @@ def test_a_download_that_cant_be_read_leaves_the_candles_waiting() -> None:
     assert [r.code for r in feed.vitals().prices] == ["filling"]
 
 
-def test_ticks_missed_while_trades_were_off_are_told_once_they_are_back() -> None:
+@pytest.mark.parametrize("how", HOWS)
+def test_ticks_missed_while_trades_were_off_are_told_at_the_first_trade_back(how: str) -> None:
     events: list[Event] = []
     feed = feed_with("ticks", events)
     sent(feed, "SUBSCRIBE", TRADES, BOOK)
     hear(feed, {**book_msg(), "tsMs": 5_000}, PUBLIC)
-    feed.received({"method": "Network.webSocketClosed", "params": {"requestId": PUBLIC}})
-    sent(feed, "SUBSCRIBE", TRADES, BOOK, socket=BACK)
+    replace_socket(feed, how, TRADES, BOOK)
+    hear(feed, trades_msg(("t1", 8_000, "27213", "0.1")), BACK)
     hear(feed, {**book_msg("27213", "27214"), "tsMs": 9_000}, BACK)
-    [missing] = [e for e in events if isinstance(e, Missing)]
-    assert (missing.interval, missing.start_ms, missing.end_ms) == ("ticks", 5_000, 9_000)
+    hear(feed, trades_msg(("t2", 9_500, "27214", "0.1")), BACK)
+    missing = [e for e in events if isinstance(e, Missing)]
+    assert [(m.interval, m.start_ms, m.end_ms) for m in missing] == [("ticks", 5_000, 8_000)]
+    prints = [e for e in events if isinstance(e, TapePrint)]
+    assert [t.time_ms for t in prints] == [8_000, 9_500] and events.index(missing[0]) < events.index(prints[0])
 
 
-def test_bars_from_trades_missed_while_the_page_reconnected_are_told() -> None:
+@pytest.mark.parametrize("how", HOWS)
+def test_bars_from_trades_missed_while_the_page_reconnected_are_told(how: str) -> None:
     events: list[Event] = []
     feed = feed_with("1s", events)
     sent(feed, "SUBSCRIBE", TRADES)
     hear(feed, trades_msg(("a", 10_000, "100", "1")), PUBLIC)  # the first whole bar: 13 000
     hear(feed, trades_msg(("b", 13_100, "100", "1")), PUBLIC)
     hear(feed, trades_msg(("c", 14_200, "101", "1")), PUBLIC)  # 13 000 sent, 14 000 being built
-    feed.received({"method": "Network.webSocketClosed", "params": {"requestId": PUBLIC}})
-    sent(feed, "SUBSCRIBE", TRADES, socket=BACK)
+    replace_socket(feed, how, TRADES)
     hear(feed, trades_msg(("d", 30_000, "102", "1")), BACK)  # back: the first whole bar is 33 000
     [missing] = [e for e in events if isinstance(e, Missing)]
     assert (missing.interval, missing.start_ms, missing.end_ms) == ("1s", 14_000, 33_000)
     assert "Vest keeps none" in str(missing)
+    assert [(b.start_ms, b.after_gap) for b in bars_of(events)] == [(13_000, False)]  # 14 000 never sent as whole
+
+
+def test_after_a_reload_trades_count_as_off_until_the_new_page_subscribes_them() -> None:
+    events: list[Event] = []
+    feed = feed_with("1s", events)
+    stream = feed.prices
+    assert stream is not None
+    sent(feed, "SUBSCRIBE", TRADES)
+    feed.received({"method": "Page.frameNavigated", "params": {"frame": {"id": "ad", "parentId": "main", "url": "https://x"}}})
+    assert stream.trades_on()  # a frame inside the page isn't a reload
+    feed.received({"method": "Page.frameNavigated", "params": {"frame": {"id": "main", "url": TAB.url}}})
+    assert not stream.trades_on() and "no_trades" in [r.code for r in stream.reasons()]  # so the Trades tab gets clicked
 
 
 # The refresh
@@ -250,11 +288,50 @@ def test_the_tab_is_refreshed_once_a_hole_has_waited_and_only_when_allowed() -> 
     keeper.keep()
     now[0] += REFRESH_AFTER_S
     keeper.keep()
-    assert refreshed == [0]  # an entry working, or the account being checked
+    assert refreshed == [0]  # the account being checked
     may[0] = True
     keeper.keep()
     keeper.keep()
     assert refreshed == [1] and str(events[-1]) == "prices: refreshing the tab, so the chart loads the candles it missed while disconnected"
+
+
+def test_a_tab_in_use_is_never_refreshed_and_its_held_candles_dont_wait_for_a_refresh() -> None:
+    events: list[Event] = []
+    now, may, refreshed = [1000.0], [False], [0]
+
+    def refresh() -> None:
+        refreshed[0] += 1
+
+    feed = reconnected(events, refreshes=True, now=now)
+    stream = feed.prices
+    assert stream is not None
+    keeper = ChartRefresh(stream, refresh, events.append, may_refresh=lambda: may[0], in_use=lambda: True)
+    now[0] += REFRESH_AFTER_S
+    keeper.keep()
+    wait(feed, now, 0)
+    assert not any(isinstance(e, Missing) for e in events)  # the account being checked: still waiting
+    may[0] = True
+    keeper.keep()
+    wait(feed, now, 0)
+    assert kinds(events)[-2:] == [("Missing", 120_000), ("Bar", 240_000)]
+    keeper.keep()
+    assert refreshed == [0] and not stream.wants_refresh()
+
+
+def test_the_trader_keeps_its_tab_while_an_entry_works_a_position_is_open_or_it_has_halted() -> None:
+    r = Rig()
+    assert not _in_use(r.trader, r.feed)
+    armed = arm_stop(r)
+    assert _in_use(r.trader, r.feed)
+    r.trader.drop(armed)
+    assert not _in_use(r.trader, r.feed)
+    r.form.on_submit = [PLACED, FILLED]
+    r.buy()
+    assert r.trader.working is None and _in_use(r.trader, r.feed)  # the position
+    hear(r.feed, CLOSED)
+    assert not _in_use(r.trader, r.feed)
+    r.trader.halted = "something it can't explain"
+    assert _in_use(r.trader, r.feed)
 
 
 def test_a_refresh_that_fails_is_told_and_not_tried_again_for_that_hole() -> None:

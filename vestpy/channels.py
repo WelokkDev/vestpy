@@ -1,7 +1,8 @@
 """Which `<market>@<stream>` channels the page has on, from its own SUBSCRIBE/UNSUBSCRIBE messages.
 
 Messages arriving on a channel never mentioned mean it was subscribed before we attached. An
-unsubscribed channel stays off whatever arrives late. A closed socket takes its channels with it.
+unsubscribed channel stays off whatever arrives late. A closed socket takes its channels with it,
+and so does a reload (`reset`): Chrome never reports the old page's sockets closed.
 """
 
 from __future__ import annotations
@@ -48,6 +49,16 @@ class Channels:
     def closed(self, socket: str) -> bool:
         on, off = self._on.pop(socket, set()), self._off.pop(socket, set())
         return bool(on or off)
+
+    def reset(self) -> bool:
+        """The tab loaded a new page. True if any channel was known."""
+        known = any(self._on.values()) or any(self._off.values())
+        self._on, self._off = {}, {}
+        return known
+
+    def sockets(self, channel: str) -> frozenset[str]:
+        """The sockets it is on."""
+        return frozenset(socket for socket, names in self._on.items() if channel in names)
 
     def state(self, channel: str) -> bool | None:
         """On, off (unsubscribed), or None (never seen)."""

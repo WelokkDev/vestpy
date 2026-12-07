@@ -13,7 +13,9 @@ from decimal import Decimal
 from typing import Any, NoReturn
 
 import pytest
-from rig import FILLED, LIMITS, PLACED, TAB, Rig, account_msg, arm_stop, book_msg, hear
+from rig import FILLED, LIMITS, PLACED, PRIVATE, TAB, Rig, account_msg, arm_stop, book_msg, hear
+from test_reconnect import FLAT, reloads
+from test_reconnect import socket as account_socket
 
 from vestpy.cdp import Target
 from vestpy.channels import Channels
@@ -25,6 +27,7 @@ from vestpy.prices import Bar, History, Missing, Quote, TapePrint, Watching, set
 from vestpy.prices.bars import ChartBars, PrintBars
 from vestpy.prices.keeper import TradesTab
 from vestpy.prices.stream import CHART_GRACE_S, PriceStream
+from vestpy.trade.connect import _may_show_trades  # pyright: ignore[reportPrivateUsage]
 from vestpy.trade.events import Event, HealthChanged, Note
 from vestpy.trade.feed import LiveFeed
 from vestpy.trade.health_watch import HealthWatch
@@ -504,7 +507,7 @@ def test_the_trades_tab_is_never_touched_while_an_entry_works() -> None:
         calls.append(r.trader.working)
         return False
 
-    keeper = TradesTab(r.stream, show, r.emit, may_click=lambda: not r.feed.book_off and r.trader.working is None, every_s=0)
+    keeper = TradesTab(r.stream, show, r.emit, may_click=lambda: _may_show_trades(r.trader, r.feed), every_s=0)
     ticket = arm_stop(r)
     watch_trigger = r.page.idle
 
@@ -519,6 +522,16 @@ def test_the_trades_tab_is_never_touched_while_an_entry_works() -> None:
     assert calls == []
     r.trader.drop(ticket)
     assert r.form.until(lambda: bool(calls)) and calls[0] is None
+
+
+def test_the_trades_tab_is_left_alone_while_the_page_reconnects() -> None:
+    r = Rig(prices="ticks")
+    assert _may_show_trades(r.trader, r.feed)
+    account_socket(r, PRIVATE, opened=False)
+    assert not _may_show_trades(r.trader, r.feed)  # the page subscribes trades again once back
+    account_socket(r, "9.1", opened=True)
+    reloads(r, FLAT)
+    assert _may_show_trades(r.trader, r.feed)
 
 
 def test_the_page_dropping_the_bid_ask_stops_entries_at_once_and_says_why() -> None:

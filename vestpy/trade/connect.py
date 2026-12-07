@@ -40,6 +40,22 @@ def _refresh(form: OrderForm, feed: LiveFeed) -> None:
     feed.wait_for(lambda: True if feed.resyncs > checked or feed.pending is not None else None, RESYNC_WAIT_S)
 
 
+def _in_use(trader: Trader, feed: LiveFeed) -> bool:
+    """The trader needs the tab as it is: a refresh would drop the account socket and hold up a
+    close for as long as it takes."""
+    return (
+        trader.working is not None
+        or trader.halted is not None
+        or feed.look(lambda: bool(feed.state.open_positions() or feed.state.open_orders()))
+    )
+
+
+def _may_show_trades(trader: Trader, feed: LiveFeed) -> bool:
+    """Not while an entry works (the click shares the page's thread with the trigger watch), nor
+    while the page reconnects: it may not show the tab then, and subscribes trades again once back."""
+    return not feed.book_off and not feed.reconnecting and trader.working is None
+
+
 @contextmanager
 def connect(
     limits: Limits,
@@ -66,7 +82,8 @@ def connect(
     `prices` turns on a price stream: "ticks", or bars such as "1s" or "5m" (see
     `vestpy.prices`). For a chart interval it waits up to HISTORY_WAIT_S for the History, and
     when the page reconnects without loading the chart's candles again, it refreshes the tab
-    once, while no entry is working and the account is checked, so the candles missed are filled.
+    once, with the account checked, so the candles missed are filled. Never with an entry
+    working, a position or order open, or the trader halted: those candles come as `Missing`.
     Without `on_event`, ticks aren't printed: printing runs on the thread that keeps the bid/ask.
     """
     # Imported here: vestpy.prices imports vestpy.trade.
@@ -103,15 +120,14 @@ def connect(
                     f" and the chart isn't on {interval}. Set it, and the history follows."
                 ))
             if stream is not None and stream.needs_trades:
-                # not while an entry works: it shares the page's thread with the trigger watch
-                keeper = TradesTab(stream, form.show_trades, emit, may_click=lambda: not feed.book_off and trader.working is None)
+                keeper = TradesTab(stream, form.show_trades, emit, may_click=lambda: _may_show_trades(trader, feed))
                 page_thread.run(keeper.keep, doing="showing the Trades tab")
                 page_thread.idle = _then(page_thread.idle, keeper.keep)
                 page_thread.idle_doing = "the working entry, or the Trades tab"
             if stream is not None and stream.refreshes:
                 refresher = ChartRefresh(
                     stream, lambda: _refresh(form, feed), emit,
-                    may_refresh=lambda: trader.working is None and trader.halted is None and feed.problem() is None,
+                    may_refresh=lambda: feed.problem() is None, in_use=lambda: _in_use(trader, feed),
                 )
                 page_thread.idle = _then(page_thread.idle, refresher.keep)
                 page_thread.idle_doing = "the working entry, or refreshing the tab for missed candles"

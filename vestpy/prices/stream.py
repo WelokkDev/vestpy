@@ -8,7 +8,8 @@
 What goes unheard while the page reconnects is filled where Vest keeps it, and told where it
 doesn't: chart candles from the chart's next candle download (`Filled`), trades and the bars
 built from them as `Missing`. With `refreshes`, something refreshes the tab when the page
-doesn't load the chart's candles again by itself (`wants_refresh`); see `vestpy.prices.bars`.
+doesn't load the chart's candles again by itself (`wants_refresh`), or says it won't
+(`wont_refresh`); see `vestpy.prices.bars`.
 
 Trades come only while the page's Trades tab shows (`needs_trades`). Fed on the feed's thread;
 `reasons()` and `wants_refresh()` take no lock. A message it can't read stops the stream, never the feed.
@@ -135,9 +136,12 @@ class PriceStream:
         self._chart_missing_since: float | None = None  # while the chart's candles aren't coming
         self._other_charts: tuple[str, ...] = ()  # the intervals the chart is sending instead
         self._chart_on = False
+        self._chart_sockets: frozenset[str] = frozenset()
+        self._trades_sockets: frozenset[str] = frozenset()
         self._held_since: float | None = None  # while chart candles wait behind a hole
         self.refreshes = refreshes  # something refreshes the tab when `wants_refresh` says so
         self.refreshed_at: float | None = None
+        self._unrefreshed: float | None = None  # the `_held_since` no refresh will come for
         self._ticks_lost_from: int | None = None  # Vest's time when trades stopped, until they're back
         self.history_done = not history or chosen.kind != "chart"
         if chosen.kind == "chart" and chosen.interval is not None:
@@ -158,27 +162,33 @@ class PriceStream:
     # From the feed's thread
 
     def channels(self, channels: Channels) -> None:
-        trades = channels.state(self._trades_channel)
-        if trades != self._trades:
+        """A channel subscribed again on another socket while still on one counts as off and on again:
+        the page reconnected before Chrome reported its old socket closed."""
+        trades, sockets = channels.state(self._trades_channel), channels.sockets(self._trades_channel)
+        again = trades is True and self._trades is True and not sockets <= self._trades_sockets
+        self._trades_sockets = sockets
+        if trades != self._trades or again:
             was, self._trades = self._trades, trades
-            if self._prints is not None and trades is True:
+            if was is True:
+                self._trades_stopped()
+            if trades is True and self._prints is not None:
                 self._prints.start()
-            elif self._prints is not None and was is True:
-                self._prints.stop()
-            if self.setting.kind == "ticks" and was is True and self._ticks_lost_from is None:
-                self._ticks_lost_from = self._vest_ms
         if self._chart_channel is not None:
-            on = channels.on()
-            if self._chart_channel in on:
+            on, sockets = channels.on(), channels.sockets(self._chart_channel)
+            if self._chart_on and self._chart is not None and (not sockets or not sockets <= self._chart_sockets):
+                self._chart.went_off()
+            self._chart_sockets, self._chart_on = sockets, bool(sockets)
+            if sockets:
                 self._chart_missing_since = None
-                self._chart_on = True
-            else:
-                if self._chart_on and self._chart is not None:
-                    self._chart.went_off()
-                self._chart_on = False
-                if self._chart_missing_since is None:
-                    self._chart_missing_since = self._clock()
+            elif self._chart_missing_since is None:
+                self._chart_missing_since = self._clock()
             self._other_charts = tuple(sorted(c.removeprefix(self._chart_prefix) for c in on if c.startswith(self._chart_prefix) and c != self._chart_channel))
+
+    def _trades_stopped(self) -> None:
+        if self._prints is not None:
+            self._prints.stop()
+        if self.setting.kind == "ticks" and self._ticks_lost_from is None:
+            self._ticks_lost_from = self._vest_ms
 
     def book(self, top: TopOfBook) -> None:
         if self.broken is not None:
@@ -223,17 +233,16 @@ class PriceStream:
             self._vest_ms = vest_ms
             if self._prints is not None:
                 self._prints.clock(vest_ms)
-            lost = self._ticks_lost_from
-            if lost is not None and self._trades is True:
-                self._ticks_lost_from = None
-                if lost < vest_ms:
-                    self._emit(Missing(self._symbol, "ticks", lost, vest_ms, UNHEARD_TICKS))
 
     def _heard_prints(self, prints: list[ExactPrint]) -> None:
         for p in prints:
             if not self._seen.add(p.print_id):
                 continue
             if self.setting.kind == "ticks":
+                lost = self._ticks_lost_from
+                if lost is not None and self._trades is True and p.time_ms > lost:
+                    self._ticks_lost_from = None
+                    self._emit(Missing(self._symbol, "ticks", lost, p.time_ms, UNHEARD_TICKS))
                 self._emit(TapePrint(self._symbol, p.print_id, p.time_ms, p.price, p.qty, p.side))
             elif self._prints is not None:
                 self._prints.add(p)
@@ -286,7 +295,7 @@ class PriceStream:
         since, chart = self._held_since, self._chart
         if since is None or chart is None or self.broken is not None:
             return
-        wait_s = FILL_WAIT_S if self.refreshes else REFRESH_AFTER_S
+        wait_s = FILL_WAIT_S if self.refreshes and since != self._unrefreshed else REFRESH_AFTER_S
         if self._clock() - since >= wait_s:
             chart.give_up(f"the chart's channel was off then, and its candles weren't loaded again within {wait_s:.0f} s")
             self._note_holding()
@@ -298,12 +307,17 @@ class PriceStream:
         a refresh makes the chart load its candles again. Once per hole. Takes no lock."""
         since, refreshed = self._held_since, self.refreshed_at
         return (
-            self.refreshes and since is not None and self.broken is None
+            self.refreshes and since is not None and self.broken is None and since != self._unrefreshed
             and (refreshed is None or refreshed < since) and self._clock() - since >= REFRESH_AFTER_S
         )
 
     def refreshing(self) -> None:
         self.refreshed_at = self._clock()
+
+    def wont_refresh(self) -> None:
+        """No refresh will come for the candles held now: `tick` sends them without waiting
+        FILL_WAIT_S for one. Takes no lock."""
+        self._unrefreshed = self._held_since
 
     def reasons(self) -> list[Reason]:
         """Worst first; empty when the stream can deliver. Takes no lock."""

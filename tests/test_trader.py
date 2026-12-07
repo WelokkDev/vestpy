@@ -933,3 +933,87 @@ def test_dropping_a_triggered_stop_limit_that_rests_cancels_its_order() -> None:
     with pytest.raises(Rejected, match="cancelled"):
         r.trader.wait_filled(t, 1)
     assert "cancel o1" in r.form.did
+
+
+def test_keep_part_is_only_for_limits() -> None:
+    with pytest.raises(ValueError, match="limit orders"):
+        Entry("buy", D("0.0001"), D("27100"), None, None, "FOK", keep_part=True)
+
+
+def test_a_gtc_limit_may_fill_on_arrival() -> None:
+    r = Rig()
+    placed = _with(account_msg(4, [order_msg("pending", "PLACED", order_type="limit", price="27214", time_in_force="GTC")]),
+                   order_intents=[exit_msg("CREATED")])
+    filled = _with(account_msg(6, [order_msg("filled", "FILLED", order_type="limit", price="27214", time_in_force="GTC",
+                                             executed_quantity="0.0001", execution_price="27213.5")]),
+                   positions=[position_msg("opened")], order_intents=[exit_msg("ACTIVATED")])
+    r.form.on_submit = [placed, filled]
+    t = r.trader.limit("buy", D("0.0001"), D("27214"), sl=D("27100"), tif="GTC")
+    assert t.order is not None and t.order.status == "filled" and r.trader.working is None
+
+
+_PLACED_CAPPED = _with(_capped("pending", "PLACED", 4), order_intents=[exit_msg("CREATED")])
+
+
+def _part(status: str, event: str, seq: int, stop: str = "ACTIVATED") -> dict[str, Any]:
+    return _with(_capped(status, event, seq, executed_quantity="0.00005", execution_price="27220.25"),
+                 positions=[position_msg("opened", quantity="0.00005")], order_intents=[exit_msg(stop)])
+
+
+def test_a_stop_limit_that_keeps_a_part_fill_cancels_the_rest_and_keeps_the_part() -> None:
+    r = Rig()
+    r.form.on_submit = [_PLACED_CAPPED, _part("accepted", "UPDATED", 6)]
+    r.form.on_cancel = [_part("cancelled", "CANCELLED", 8)]
+    t = r.trader.stop_limit("buy", D("0.0001"), D("27220"), D("27220.5"), sl=D("27100"), keep_part=True)
+    hear(r.feed, AT_TRIGGER, "53.1")
+    got = r.trader.wait_filled(t, 2)
+    assert got is not None and got.order is not None and got.order.executed == D("0.00005")
+    assert "cancel o1" in r.form.did and not any(d.startswith("close") for d in r.form.did)
+    assert r.trader.halted is None and r.trader.working is None
+
+
+def test_a_part_fill_is_still_closed_without_keep_part() -> None:
+    r = Rig()
+    r.form.on_submit = [_PLACED_CAPPED, _part("accepted", "UPDATED", 6)]
+    r.form.on_cancel, r.form.on_close = [_part("cancelled", "CANCELLED", 8)], [CLOSED]
+    t = r.trader.stop_limit("buy", D("0.0001"), D("27220"), D("27220.5"), sl=D("27100"))
+    hear(r.feed, AT_TRIGGER, "53.1")
+    with pytest.raises(Halted):
+        r.trader.wait_filled(t, 2)
+    assert "close p1" in r.form.did
+
+
+def test_a_kept_part_whose_stop_is_not_active_is_closed() -> None:
+    r = Rig()
+    r.form.on_submit = [_PLACED_CAPPED, _part("accepted", "UPDATED", 6, stop="CREATED")]
+    r.form.on_cancel, r.form.on_close = [_part("cancelled", "CANCELLED", 8, stop="CREATED")], [CLOSED]
+    t = r.trader.stop_limit("buy", D("0.0001"), D("27220"), D("27220.5"), sl=D("27100"), keep_part=True)
+    hear(r.feed, AT_TRIGGER, "53.1")
+    with pytest.raises(Halted, match="stop isn't confirmed"):
+        r.trader.wait_filled(t, 2)
+    assert "close p1" in r.form.did
+
+
+def test_dropping_a_resting_limit_that_kept_a_part_keeps_what_filled() -> None:
+    r = Rig()
+    r.form.on_submit = [_PLACED_CAPPED, _capped("accepted", "UPDATED", 6)]
+    r.form.on_cancel = [_part("cancelled", "CANCELLED", 8)]
+    t = r.trader.stop_limit("buy", D("0.0001"), D("27220"), D("27220.5"), sl=D("27100"), keep_part=True)
+    hear(r.feed, AT_TRIGGER, "53.1")
+    assert r.trader.wait_filled(t, 0.5) is None
+    r.trader.drop(t)
+    got = r.trader.wait_filled(t, 1)
+    assert got is not None and got.order is not None and got.order.executed == D("0.00005")
+    assert not any(d.startswith("close") for d in r.form.did) and r.trader.halted is None
+
+
+def test_dropping_a_resting_limit_without_keep_part_still_closes_what_filled() -> None:
+    r = Rig()
+    r.form.on_submit = [_PLACED_CAPPED, _capped("accepted", "UPDATED", 6)]
+    r.form.on_cancel, r.form.on_close = [_part("cancelled", "CANCELLED", 8)], [CLOSED]
+    t = r.trader.stop_limit("buy", D("0.0001"), D("27220"), D("27220.5"), sl=D("27100"))
+    hear(r.feed, AT_TRIGGER, "53.1")
+    assert r.trader.wait_filled(t, 0.5) is None
+    with pytest.raises(Halted, match="filled before the cancel"):
+        r.trader.drop(t)
+    assert "close p1" in r.form.did
