@@ -10,14 +10,14 @@ Unofficial, and not affiliated with Vest. Check Vest's terms before using it.
 
 ## Quick start
 
-Needs macOS, Google Chrome and [uv](https://docs.astral.sh/uv/).
+Needs macOS or Windows, Google Chrome and [uv](https://docs.astral.sh/uv/).
 
 ```sh
 git clone https://github.com/WelokkDev/vestpy.git
 cd vestpy
 uv sync
 uv run python -m vestpy.chrome              # opens a separate Chrome window
-# open an NQ chart on next.vestmarkets.com in that window, then:
+# on macOS, open an NQ chart on next.vestmarkets.com in that window (Windows opens it), then:
 uv run python -m vestpy.record --minutes 2  # record
 uv run python -m vestpy.record.show         # show what today's recordings hold
 uv run python -m vestpy.prices --bars 5m    # or --ticks: live prices in the terminal, nothing saved

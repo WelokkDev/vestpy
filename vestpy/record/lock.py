@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import os
+import sys
+from collections.abc import Callable
 from pathlib import Path
+
+SYNCHRONIZE = 0x00100000
+WAIT_OBJECT_0 = 0
+ERROR_INVALID_PARAMETER = 87  # what OpenProcess says for a pid no process has
 
 
 class AlreadyRecording(Exception):
@@ -54,6 +62,9 @@ def _lock_pid(path: Path) -> int | None:
 
 
 def _running(pid: int) -> bool:
+    if sys.platform == "win32":
+        # On Windows, os.kill(pid, 0) sends a Ctrl+C rather than checking the pid.
+        return _running_windows(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -61,3 +72,33 @@ def _running(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+@functools.cache
+def _kernel32() -> tuple[ctypes.CDLL, Callable[[], int]]:
+    """kernel32, and how to read the error its last call set."""
+    if sys.platform != "win32":
+        raise OSError("no kernel32 off Windows")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    return kernel32, ctypes.get_last_error
+
+
+def _running_windows(pid: int) -> bool:
+    """False only when Windows says the process is gone: any other doubt keeps the lock, and
+    the refusal says how to clear it."""
+    kernel32, last_error = _kernel32()
+    handle: int | None = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+    if not handle:
+        return last_error() != ERROR_INVALID_PARAMETER
+    try:
+        # A process can be opened after it ends, while anything still holds a handle to it; its
+        # handle is signaled once it has ended.
+        return kernel32.WaitForSingleObject(handle, 0) != WAIT_OBJECT_0
+    finally:
+        kernel32.CloseHandle(handle)

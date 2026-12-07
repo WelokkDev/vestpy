@@ -1,4 +1,4 @@
-"""A minimal Chrome DevTools Protocol client: list tabs, attach, read events.
+"""A minimal Chrome DevTools Protocol client: list and open tabs, attach, read events.
 
 Talks only to Chrome's local debugging port (127.0.0.1). Nothing here contacts Vest.
 """
@@ -11,6 +11,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
+from urllib.parse import quote
 
 DEBUG_HOST = "127.0.0.1"
 DEBUG_PORT = 9222
@@ -48,6 +49,13 @@ def list_targets(port: int = DEBUG_PORT) -> list[Target]:
         if t.get("type") == "page" and isinstance(ws, str):
             out.append(Target(str(t.get("id", "")), str(t.get("url", "")), str(t.get("title", "")), ws))
     return out
+
+
+def open_tab(url: str, port: int = DEBUG_PORT) -> None:
+    # Chrome opens a tab from /json/new only on a PUT.
+    request = urllib.request.Request(f"http://{DEBUG_HOST}:{port}/json/new?{quote(url, safe=':/')}", method="PUT")
+    with urllib.request.urlopen(request, timeout=5):
+        pass
 
 
 class _WsCdpSession:

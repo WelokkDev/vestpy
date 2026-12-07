@@ -14,13 +14,18 @@ from typing import cast
 import pytest
 
 import vestpy.record.__main__ as cli
+import vestpy.record.lock as lock_module
 import vestpy.record.tap as tap_module
 from vestpy.cdp import ORIGIN, Target
 from vestpy.fields import UnexpectedShape
 from vestpy.messages import parse_depth, parse_prints, parse_ticker
 from vestpy.record.__main__ import main
 from vestpy.record.drop import DropWriter, read_drop, summarize
-from vestpy.record.lock import AlreadyRecording, RecorderLock
+from vestpy.record.lock import (
+    AlreadyRecording,
+    RecorderLock,
+    _running_windows,  # pyright: ignore[reportPrivateUsage]
+)
 from vestpy.record.router import FrameRouter
 from vestpy.record.tap import Listener, TabListener, Tap, TapEvent, record
 from vestpy.session import ET, window
@@ -581,6 +586,44 @@ def test_a_crashed_recorders_lock_is_taken_over(tmp_path: Path) -> None:
     with RecorderLock(tmp_path):
         assert lock.read_text() == str(os.getpid())
     assert not lock.exists()
+
+
+class Kernel32:
+    """Stands in for kernel32's process calls: each pid is "running", "ended" (opened through a
+    handle something still holds) or "denied"; any other pid has no process."""
+
+    def __init__(self, processes: dict[int, str]) -> None:
+        self.processes = processes
+        self.error = 0
+        self.open: list[int] = []
+
+    def OpenProcess(self, _access: int, _inherit: bool, pid: int) -> int | None:
+        state = self.processes.get(pid)
+        if state in (None, "denied"):
+            self.error = 87 if state is None else 5  # ERROR_INVALID_PARAMETER, ERROR_ACCESS_DENIED
+            return None
+        self.open.append(pid)
+        return pid
+
+    def WaitForSingleObject(self, handle: int, _ms: int) -> int:
+        return 0 if self.processes[handle] == "ended" else 0x102  # WAIT_OBJECT_0, WAIT_TIMEOUT
+
+    def CloseHandle(self, handle: int) -> int:
+        self.open.remove(handle)
+        return 1
+
+
+@pytest.mark.parametrize(
+    ("state", "running"),
+    [("running", True), ("ended", False), (None, False), ("denied", True)],
+)
+def test_windows_asks_windows_whether_the_lock_holder_runs(
+    monkeypatch: pytest.MonkeyPatch, state: str | None, running: bool
+) -> None:
+    kernel32 = Kernel32({} if state is None else {4242: state})
+    monkeypatch.setattr(lock_module, "_kernel32", lambda: (kernel32, lambda: kernel32.error))
+    assert _running_windows(4242) is running
+    assert kernel32.open == []
 
 
 def test_the_recorder_stops_before_recording_anything_when_another_is_running(tmp_path: Path) -> None:
