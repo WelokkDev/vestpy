@@ -54,10 +54,10 @@ HEALTH: list[tuple[Callable[[Rig], object], str, tuple[str, ...], str]] = [
     (_later_with_a_fresh_price, "waiting", ("account_quiet",), "the account socket has been silent for 46 s"),
     (lambda r: setattr(r, "now", r.now + 46), "waiting", ("account_quiet", "book_stale"),
      "the account socket has been silent for 46 s; the bid/ask is 46.0 s old"),
-    (_socket_closed, "broken", ("feed_broken",), "the account socket closed"),
+    (_socket_closed, "waiting", ("reconnecting",), "the page lost its account socket 0 s ago"),
     (lambda r: r.feed.received({"method": "Network.webSocketCreated", "params": {
-        "requestId": "9.9", "url": "wss://ws.hz.vestmarkets.com/ws/private"}}), "broken", ("feed_broken",),
-     "the page reconnected, so messages may have been missed"),
+        "requestId": "9.9", "url": "wss://ws.hz.vestmarkets.com/ws/private"}}), "waiting", ("reconnecting",),
+     "checking the account against what Vest lists"),
     (lambda r: r.feed.ended("gone"), "broken", ("feed_broken",), "lost the tab (gone)"),
     (lambda r: hear(r.feed, {"channel": "account_state", "data": {}}), "broken", ("feed_broken",), "can't read"),
     (lambda r: setattr(r.trader, "halted", "something"), "broken", ("halted",), "halted: something"),
@@ -232,21 +232,21 @@ def test_broken_is_told_at_once_even_while_a_wait_is_held() -> None:
     watch.check()
     r.now += 3
     watch.check()
-    _socket_closed(r)
+    r.feed.ended("gone")
     watch.check()
-    assert _told(r) == ["health: ready", "health: broken (the account socket closed)"]
+    assert _told(r) == ["health: ready", "health: broken (lost the tab (gone))"]
 
 
 def test_broken_stays_broken() -> None:
     r = Rig()
     watch = HealthWatch(r.trader.health, r.emit)
     watch.check()
-    _socket_closed(r)
+    r.feed.ended("gone")
     watch.check()
     _fresh(r)  # messages still arrive, but nothing says none were missed
     watch.check()
     assert r.trader.health().state == "broken"
-    assert _told(r) == ["health: ready", "health: broken (the account socket closed)"]
+    assert _told(r) == ["health: ready", "health: broken (lost the tab (gone))"]
 
 
 def test_the_watch_looks_by_itself_until_stopped() -> None:

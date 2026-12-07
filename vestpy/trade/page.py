@@ -41,7 +41,7 @@ class _MarketList(TabReader):
 
     def __init__(self, target: Target, connect: Callable[[str], CdpSession]) -> None:
         super().__init__(target, connect)
-        self._downloads = Downloads(_is_market_list, self._got)
+        self._downloads = Downloads(lambda url: True if _is_market_list(url) else None, lambda body, failed, _: self._got(body, failed))
         self.done = threading.Event()
         self.body: str | None = None
         self.failed: str | None = None

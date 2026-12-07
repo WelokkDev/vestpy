@@ -47,6 +47,7 @@ from vestpy.trade.feed import LiveFeed
 from vestpy.trade.form import OrderForm
 from vestpy.trade.health import Health, Reason, assess
 from vestpy.trade.page_thread import PageThread
+from vestpy.trade.resync import Verdict
 from vestpy.trade.rules import (
     Entry,
     Limits,
@@ -464,7 +465,10 @@ class Trader:
         return ticket
 
     def _watch(self) -> None:
-        """Between calls, on the page's thread: send a stop entry at its trigger, confirm a resting limit's fill."""
+        """Between calls, on the page's thread: confirm the page's account for a reconnect, send a stop
+        entry at its trigger, confirm a resting limit's fill."""
+        if (pending := self._feed.pending) is not None:
+            self._confirm_account(pending)
         ticket = self._working
         if ticket is None or self.halted is not None or self._left:
             return
@@ -481,9 +485,25 @@ class Trader:
             except Halted:
                 pass
 
+    def _confirm_account(self, pending: Verdict) -> None:
+        """A reconnect may close or take in positions only if the page still shows this trader's account."""
+        try:
+            shown = self._form.account()
+        except Exception:
+            return  # unreadable for now: the next turn looks again
+        if shown.endswith(self._limits.account):
+            self._feed.account_confirmed(pending)
+        else:
+            self._feed.account_refused(
+                f"after the reconnect the page shows {shown!r}, not {self._limits.account!r}: what it reloaded may be another account's"
+            )
+
     def _watch_trigger(self, armed: Ticket) -> None:
         if self._feed.broken is not None:
             self._disarm(armed, self._feed.broken)
+            return
+        if self._feed.reconnecting:
+            self._disarm(armed, "the page lost its account socket")
             return
         book = self._feed.look(lambda: None if self._feed.problem() else self._feed.book)
         if book is None or not reached(armed.entry, book):
@@ -571,6 +591,7 @@ class Trader:
         if not self._live:
             self._emit(Note(f"dry run, didn't {doing}"))
             return None
+        self._refuse_if_reconnecting(doing)
         try:
             problem = self._wrong_page()
             if problem is None:
@@ -583,6 +604,11 @@ class Trader:
         if result is None:
             self._halt(f"tried to {doing}, but it wasn't confirmed; check the page ({self._page_says()})")
         return result
+
+    def _refuse_if_reconnecting(self, doing: str) -> None:
+        """Nothing done while the page reconnects could be confirmed."""
+        if self._feed.reconnecting:
+            raise Refused(f"the page is reconnecting its account socket, so nothing was done; {doing} once it's back")
 
     def _cancel_if_open(self, order_id: str) -> None:
         if not self._feed.look(lambda: self._feed.state.orders[order_id].ended):
@@ -610,6 +636,7 @@ class Trader:
     @_on_page
     def flatten(self) -> None:
         """Drop a waiting stop entry, cancel every order we know of, close every position the page shows, then check."""
+        self._refuse_if_reconnecting("flatten")
         if self._working is not None and self._working.order is None:
             self._disarm(self._working, "flattening")
         for order in self._feed.look(self._feed.state.open_orders):

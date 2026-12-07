@@ -4,11 +4,12 @@ Three states, by who has to act:
 
 - ready: nothing is in the way.
 - waiting: it should clear by itself. No bid/ask yet, or one older than BOOK_MAX_AGE_S; the
-  account socket not open yet, or silent for over QUIET_AFTER_S (both in `vestpy.trade.feed`);
+  account socket not open yet, silent for over QUIET_AFTER_S, or being reconnected by the page
+  for up to RECONNECT_S (all in `vestpy.trade.feed`);
   or the page's thread on one call for twice as long as the slowest normal call can take
   (SLOWEST_CALL_WAITS in `vestpy.trade.trader`: an entry Vest is slow to confirm, then its undo).
-- broken: it needs you. The feed broke (its socket closed, the tab went, the page
-  reconnected, or a message it can't read), the page dropped the bid/ask (it left the trade
+- broken: it needs you. The feed broke (the tab went, the page didn't reconnect in time, the
+  account didn't match after it did, or a message it can't read), the page dropped the bid/ask (it left the trade
   page), the page's thread stopped (nothing is watched or clicked any more), the trader
   halted, or it has left.
 
@@ -38,6 +39,7 @@ State = Literal["ready", "waiting", "broken"]
 Code = Literal[
     "no_account",  # waiting: the account socket hasn't opened yet
     "account_quiet",  # waiting: it has said nothing for over QUIET_AFTER_S
+    "reconnecting",  # waiting: the page lost its account socket, or is checking the account after getting it back
     "no_book",  # waiting: no bid/ask yet
     "book_stale",  # waiting: the bid/ask is older than BOOK_MAX_AGE_S
     "page_busy",  # waiting: the page's thread has been on one call for longer than a normal call takes

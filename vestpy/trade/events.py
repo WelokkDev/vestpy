@@ -125,6 +125,23 @@ class HealthChanged(Event):
         return f"health: {self.health}"
 
 
+@dataclass(frozen=True, slots=True)
+class Resynced(Event):
+    """The page got its account socket back, and the account was checked against what Vest lists."""
+
+    gone: tuple[Position, ...]  # closed while disconnected: Vest no longer lists them, and how isn't known
+    found: tuple[Position, ...]  # listed by Vest, never seen: opened before connecting, or while disconnected
+    down_s: float
+
+    def __str__(self) -> str:
+        said = f"account socket back after {self.down_s:.0f} s"
+        if not (self.gone or self.found):
+            return f"{said}: Vest lists the account as vestpy had it"
+        parts = [f"closed while disconnected: {p.position_id}" for p in self.gone]
+        parts += [f"found open: {p.position_id} {p.side} {p.quantity}" for p in self.found]
+        return f"{said}; " + "; ".join(parts)
+
+
 # What Vest reports
 
 

@@ -688,7 +688,7 @@ def finished(request: str) -> dict[str, object]:
 
 def test_a_wanted_download_is_asked_of_chrome_once_it_finishes_and_handed_over_once() -> None:
     got: list[tuple[str | None, str | None]] = []
-    downloads = Downloads(lambda url: url.endswith("/wanted"), lambda body, failed: got.append((body, failed)))
+    downloads = Downloads(lambda url: True if url.endswith("/wanted") else None, lambda body, failed, _: got.append((body, failed)))
     chrome = FakeChrome()
     downloads.received(requested("r1", "https://x/wanted"), chrome)
     downloads.received(requested("r2", "https://x/other"), chrome)
@@ -703,6 +703,16 @@ def test_a_wanted_download_is_asked_of_chrome_once_it_finishes_and_handed_over_o
     assert got == [("the candles", None)] and len(chrome.asked) == 1
 
 
+def test_an_answer_that_isnt_2xx_is_told_as_failed_never_read_and_keeps_its_tag() -> None:
+    got: list[tuple[str | None, str | None, str]] = []
+    downloads = Downloads(lambda _url: "socket 9.2", lambda body, failed, tag: got.append((body, failed, tag)))
+    chrome = FakeChrome()
+    downloads.received(requested("r1", "https://x/v3/positions/opened"), chrome)
+    downloads.received({"method": "Network.responseReceived", "params": {"requestId": "r1", "response": {"status": 401}}}, chrome)
+    downloads.received(finished("r1"), chrome)
+    assert got == [(None, "Vest answered 401", "socket 9.2")] and chrome.asked == []
+
+
 @pytest.mark.parametrize(("ending", "why"), [
     ({"method": "Network.loadingFailed", "params": {"requestId": "r1", "errorText": "net::ERR_ABORTED"}},
      "the download failed: net::ERR_ABORTED"),
@@ -712,7 +722,7 @@ def test_a_wanted_download_is_asked_of_chrome_once_it_finishes_and_handed_over_o
 ])
 def test_a_download_that_cannot_be_had_says_why_once(ending: dict[str, object], why: str) -> None:
     got: list[tuple[str | None, str | None]] = []
-    downloads = Downloads(lambda _url: True, lambda body, failed: got.append((body, failed)))
+    downloads = Downloads(lambda _url: True, lambda body, failed, _: got.append((body, failed)))
     chrome = FakeChrome()
     downloads.received(requested("r1", "https://x/candles"), chrome)
     if "id" in ending:  # Chrome's answer: the download itself finished

@@ -1,10 +1,13 @@
 """One Vest tab's live account state and best bid/ask, read through Chrome's debugging port.
 
 Sends nothing to Vest, apart from refreshing the tab once at the start: that is how
-we see the private socket open, so we can tell later if it dies. Anything that can't
-be trusted afterwards (socket closed, tab gone, a message that doesn't parse) sets
-`broken`, and it stays set. With `account=False` it watches prices only, and refreshes
-only with `reload`.
+we see the private socket open, so we can tell later if it goes. When the page loses it,
+the feed waits while the page reconnects (`reconnecting`), then checks the account against
+what Vest lists once the page reloads it (`vestpy.trade.resync`). Messages sent meanwhile
+are lost, and Vest doesn't send them again. Anything that can't be trusted afterwards (no
+socket back within RECONNECT_S, an account that doesn't match, the tab gone, a message that
+doesn't parse) sets `broken`, and it stays set. With `account=False` it watches prices only,
+and refreshes only with `reload`.
 
 Each change Vest reports goes to `emit` as an event, on this feed's thread, before
 anyone can read the change, so nothing acts on it before the listener hears it.
@@ -26,6 +29,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
+from urllib.parse import urlsplit
 
 from vestpy.cdp import (
     CdpSession,
@@ -42,8 +46,18 @@ from vestpy.fields import UnexpectedShape
 from vestpy.markets import Market
 from vestpy.messages import TopOfBook, parse_depth
 from vestpy.trade.account import CHANNEL, AccountState, parse_account
-from vestpy.trade.events import Event, Note, reported
+from vestpy.trade.events import Event, Note, Resynced, reported
 from vestpy.trade.health import Code, Reason
+from vestpy.trade.resync import (
+    POSITIONS,
+    RESTING,
+    Listed,
+    Verdict,
+    check,
+    listed_positions,
+    resting_orders,
+    settle,
+)
 
 if TYPE_CHECKING:
     from vestpy.prices.stream import PriceStream
@@ -51,7 +65,8 @@ if TYPE_CHECKING:
 PRIVATE_PATH = "/ws/private"
 QUIET_AFTER_S = 45.0  # the page pings the private socket every 30 s
 BOOK_MAX_AGE_S = 2.0
-ACCOUNT: frozenset[Code] = frozenset({"feed_broken", "no_account", "account_quiet"})
+RECONNECT_S = 300.0  # the page took up to 55 s after the network came back, in two drills
+ACCOUNT: frozenset[Code] = frozenset({"feed_broken", "no_account", "account_quiet", "reconnecting"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +78,8 @@ class Vitals:
     account_quiet_s: float | None  # since the account socket last spoke (or opened)
     book_off: bool = False  # the page unsubscribed the bid/ask
     account: bool = True
+    down_s: float | None = None  # since the page lost its account socket; None while it has one
+    checking: bool = False  # the page has a socket back, and the account is being checked
     prices: tuple[Reason, ...] = ()  # the price stream's; never in `reasons()`
 
     def reasons(self) -> list[Reason]:
@@ -72,7 +89,11 @@ class Vitals:
             found.append(Reason("feed_broken", self.broken))
         if self.book_off:
             found.append(Reason("book_off", "the page stopped sending the bid/ask, as it does when it leaves the trade page"))
-        if self.account and self.account_quiet_s is None:
+        if self.account and self.down_s is not None:
+            found.append(Reason("reconnecting", "the page has its account socket back; checking the account against"
+                                " what Vest lists" if self.checking else f"the page lost its account socket"
+                                f" {self.down_s:.0f} s ago; waiting for it to reconnect"))
+        elif self.account and self.account_quiet_s is None:
             found.append(Reason("no_account", "the account socket hasn't opened yet"))
         elif self.account and self.account_quiet_s is not None and self.account_quiet_s > QUIET_AFTER_S:
             found.append(Reason("account_quiet", f"the account socket has been silent for {self.account_quiet_s:.0f} s"))
@@ -109,10 +130,20 @@ class LiveFeed(TabReader):
         self._account = account
         self.prices = prices
         self._channels = Channels()
-        self._downloads = Downloads(self._wants_history, self._history)
+        self._downloads = Downloads(lambda url: True if self._wants_history(url) else None, self._history)
+        self._reloads = [
+            Downloads(lambda url: self._reload_under(url, POSITIONS), self._positions),
+            Downloads(lambda url: self._reload_under(url, RESTING), self._resting),
+        ] if account else []
         self._market_prefix = f"{market.symbol}@"
         self._private: str | None = None
         self._private_at: float | None = None  # set when the account socket opens
+        self._down_at: float | None = None  # when the page lost its account socket; None while it has one
+        self._back: str | None = None  # the newest account socket the page opened since, while it stays open
+        self._listed: list[Listed] | None = None  # what the page reloaded since `_back` opened
+        self._resting_count: int | None = None
+        self._differed: Verdict | None = None  # the last check that found differences, to see them twice
+        self._pending: Verdict | None = None  # changes to make once the trader confirms the page's account
         self._book_at: float | None = None  # set with the first bid/ask
         self._book_off = False
         self._changed = threading.Condition()
@@ -122,7 +153,7 @@ class LiveFeed(TabReader):
 
     def vitals(self) -> Vitals:
         """How the feed is doing, read without the lock: each value is one attribute, written whole."""
-        broken, book_at, account_at = self.broken, self._book_at, self._private_at
+        broken, book_at, account_at, down_at = self.broken, self._book_at, self._private_at, self._down_at
         now = self._clock()
         return Vitals(
             broken=broken,
@@ -130,6 +161,8 @@ class LiveFeed(TabReader):
             account_quiet_s=None if account_at is None else now - account_at,
             book_off=self._book_off,
             account=self._account,
+            down_s=None if down_at is None else now - down_at,
+            checking=self._back is not None,
             prices=() if self.prices is None else tuple(self.prices.reasons()),
         )
 
@@ -176,7 +209,9 @@ class LiveFeed(TabReader):
         elif method == "Network.webSocketClosed":
             socket = str(p.get("requestId", ""))
             if self._private is not None and socket == self._private:
-                self._break("the account socket closed")
+                self._went_down()
+            elif socket == self._back:
+                self._back = self._pending = None  # a try that failed: the page tries again
             self._channels_changed(self._channels.closed(socket))
         elif (sent := sent_text(message)) is not None:
             self._channels_changed(self._channels.sent(*sent))
@@ -184,6 +219,12 @@ class LiveFeed(TabReader):
             self._frame(*frame)
         else:
             self._downloads.received(message, self.session)
+            for reload in self._reloads:
+                reload.received(message, self.session)
+        self._give_up_if_long()
+
+    def idle(self, session: CdpSession) -> None:
+        self._give_up_if_long()
 
     def _wants_history(self, url: str) -> bool:
         prices = self.prices
@@ -194,17 +235,116 @@ class LiveFeed(TabReader):
         except Exception:
             return False
 
-    def _history(self, body: str | None, failed: str | None) -> None:
+    def _history(self, body: str | None, failed: str | None, _: bool) -> None:
         self._tell_prices(lambda prices: prices.history(body, failed))
         with self._changed:  # connect waits for it
             self._changed.notify_all()
 
     def _private_opened(self, socket: str) -> None:
-        if self._private is not None:
-            self._break("the page reconnected, so messages may have been missed")
         with self._changed:
-            self._private, self._private_at = socket, self._clock()
+            if self._private is None and self._down_at is None:  # the first, as the tab loads
+                self._private, self._private_at = socket, self._clock()
+            else:  # the page is reconnecting, and this one may stay open
+                self._down_at = self._clock() if self._down_at is None else self._down_at
+                self._private, self._back, self._listed, self._resting_count = None, socket, None, None
+                self._differed = self._pending = None
             self._changed.notify_all()
+        self._on_change()
+
+    def _went_down(self) -> None:
+        with self._changed:
+            self._private = None
+            self._down_at = self._clock() if self._down_at is None else self._down_at
+            self._changed.notify_all()
+        self._on_change()
+
+    def _carry_on(self, verdict: Verdict) -> None:
+        """Under the lock: the account is the feed's again."""
+        settle(self.state, verdict)
+        down_s = self._clock() - (self._down_at or self._clock())
+        self._private, self._private_at = self._back, self._clock()
+        self._back = self._down_at = self._differed = self._pending = None
+        self._emit(Resynced(verdict.gone, tuple(e.position for e in verdict.found), down_s))
+
+    @property
+    def pending(self) -> Verdict | None:
+        """Positions a reconnect would close or take in, held until the trader confirms the page still
+        shows its account (`account_confirmed`, `account_refused`). Takes no lock."""
+        return self._pending
+
+    def account_confirmed(self, verdict: Verdict) -> None:
+        with self._changed:
+            if verdict is not self._pending or self.broken is not None:
+                return  # a newer try, or too late
+            self._carry_on(verdict)
+            self._changed.notify_all()
+        self._on_change()
+
+    def account_refused(self, why: str) -> None:
+        self._break(why)
+
+    @property
+    def reconnecting(self) -> bool:
+        """The page lost its account socket, and the account hasn't been checked since. Not once
+        broken: then only a person can tell. Takes no lock."""
+        return self._down_at is not None and self.broken is None
+
+    def _give_up_if_long(self) -> None:
+        down_at = self._down_at
+        if down_at is not None and self.broken is None and self._clock() - down_at > RECONNECT_S:
+            self._break(f"the page didn't get its account socket back within {RECONNECT_S / 60:.0f} min")
+
+    def _reload_under(self, url: str, path: str) -> str | None:
+        """The socket a reload of `path` is asked under, or None if it isn't wanted."""
+        parts = urlsplit(url)
+        if parts.path != path or not (parts.hostname or "").endswith(".vestmarkets.com"):
+            return None
+        return self._back
+
+    def _positions(self, body: str | None, failed: str | None, back: str) -> None:
+        if body is None or back != self._back:
+            return  # a load that failed or was refused, or one asked before this socket: the page loads them again
+        try:
+            self._listed = listed_positions(body)
+        except UnexpectedShape as e:
+            self._break(f"can't read Vest's positions after the reconnect ({e})")
+            return
+        self._check()
+
+    def _resting(self, body: str | None, failed: str | None, back: str) -> None:
+        if body is None or back != self._back:
+            return
+        try:
+            self._resting_count = resting_orders(body)
+        except UnexpectedShape as e:
+            self._break(f"can't read Vest's orders after the reconnect ({e})")
+            return
+        self._check()
+
+    def _check(self) -> None:
+        """With both reloads in, believe the account again if it matches. A difference counts only
+        when the next reloads show it too: a fill can land between a reload and its message."""
+        wrong: tuple[str, ...] = ()
+        with self._changed:
+            listed, resting, back, down_at = self._listed, self._resting_count, self._back, self._down_at
+            if listed is None or resting is None or back is None or down_at is None or self._pending is not None:
+                return
+            self._listed, self._resting_count = None, None
+            verdict = check(self.state, listed, resting)
+            if not verdict.same and (self._differed is None or verdict.key() != self._differed.key()):
+                self._differed = verdict
+                return
+            if verdict.wrong:
+                wrong = verdict.wrong
+            elif verdict.same:
+                self._carry_on(verdict)
+            else:  # a tab switched to another account would reload that account's: the trader looks first
+                self._pending = verdict
+            self._changed.notify_all()
+        if wrong:
+            self._break(f"after the reconnect, {'; '.join(wrong)}")
+        else:
+            self._on_change()
 
     def _channels_changed(self, changed: bool) -> None:
         if not changed:
