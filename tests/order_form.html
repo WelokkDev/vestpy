@@ -83,11 +83,11 @@ A test makes the page misbehave through `effects.<field>`, or by changing the pa
 <script>
   const MID = 27333.625
   const OPTIONS = {
-    unit: () => ["USD", "NQ"], // GUESS: the survey shows USD chosen; "NQ" is how a position names its size
+    unit: () => ["USD", "NAS100-PERP"], // GUESS: the options' order; the page shows NAS100-PERP chosen
     tif: () => (S.type == "market" ? ["IOC", "FOK"] : ["GTC", "IOC", "ALO"]), // GUESS, but for IOC on Market and GTC elsewhere
   }
   const S = {
-    type: "market", price: "27333.62", size: "", unit: "NQ", tif: "IOC", reduceOnly: false, leverage: 10,
+    type: "market", price: "27333.62", size: "", unit: "NAS100-PERP", tif: "IOC", reduceOnly: false, leverage: 10,
     exits: true, exitsUnit: "price", asLimit: false, tp: "", sl: "",
     tab: "active-positions", positions: [], orders: [], orderValue: null, delay: 0,
   }
@@ -119,7 +119,7 @@ A test makes the page misbehave through `effects.<field>`, or by changing the pa
     for (const el of document.querySelectorAll("[data-field]")) {
       const value = S[el.dataset.field], role = el.getAttribute("role")
       if (role == "tab") el.setAttribute("aria-selected", value == el.dataset.value)
-      else if (role == "combobox") el.textContent = value
+      else if (role == "combobox" || "toggle" in el.dataset) el.textContent = value
       else if (role) el.setAttribute("aria-checked", value)
       else if (el.value !== value) el.value = value
     }
@@ -181,7 +181,7 @@ A test makes the page misbehave through `effects.<field>`, or by changing the pa
     body.innerHTML = `<div role="tablist">
         <button role="tab" type="button" aria-selected="true" data-testid="ordertype-tab-market">Market</button>
         <button role="tab" type="button" aria-selected="false" data-testid="ordertype-tab-limit">Limit</button></div>
-      <input data-testid="size-input" value="0.0001"><button role="combobox" type="button" data-testid="size-unit-select">NQ</button>
+      <input data-testid="size-input" value="0.0001"><button role="combobox" type="button" data-testid="size-unit-select">NAS100-PERP</button>
       <span role="slider" aria-valuenow="100"></span> TIF <button role="combobox" type="button" data-testid="tif-select">FOK</button>
       <button type="submit" data-testid="close-submit">Close 0.0001 NQ</button>`
     body.querySelector("[data-testid=close-submit]").onclick = () => {
@@ -219,9 +219,18 @@ A test makes the page misbehave through `effects.<field>`, or by changing the pa
 
   function boot(settings) {
     Object.assign(S, settings)
+    if (S.unitToggle) { // BTC's form: a button that steps through the units instead of a list
+      const toggle = Object.assign(document.createElement("button"), { type: "button" })
+      Object.assign(toggle.dataset, { testid: "size-unit-toggle", field: "unit", toggle: "" })
+      $("size-unit-select").replaceWith(toggle)
+    }
     for (const el of document.querySelectorAll("[data-field]")) {
       const { field, value } = el.dataset, role = el.getAttribute("role")
-      if (role == "tab") el.onmousedown = () => set({ [field]: value }) // radix selects on mousedown
+      if ("toggle" in el.dataset) el.onclick = () => {
+        const units = OPTIONS.unit()
+        set({ [field]: units[(units.indexOf(S[field]) + 1) % units.length] })
+      }
+      else if (role == "tab") el.onmousedown = () => set({ [field]: value }) // radix selects on mousedown
       else if (role == "combobox") el.onpointerdown = () => openList(el) // radix opens on pointerdown
       else if (role) el.onclick = () => set({ [field]: !S[field] })
       else el.oninput = () => set({ [field]: el.value })

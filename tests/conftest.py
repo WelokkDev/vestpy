@@ -1,11 +1,18 @@
-"""Stops the page thread of every Rig a test made, after the test."""
+"""Gives every test its own data folder, where a trader's hold on its tab is kept, and stops
+the page thread of every Rig a test made, after the test."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 from rig import RIGS
+
+
+@pytest.fixture(autouse=True)
+def own_data_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VESTPY_DATA_PATH", str(tmp_path / "vestpy-data"))
 
 
 @pytest.fixture(autouse=True)

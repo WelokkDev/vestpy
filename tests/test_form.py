@@ -86,11 +86,11 @@ def show(browser: Browser) -> Iterator[Open]:
 
 
 MARKET: dict[str, Any] = {
-    "unit": "NQ", "size": D("0.0125"), "price": None, "tif": "IOC", "sl": D("27300.25"), "tp": D("27400.5"),
+    "unit": "NAS100-PERP", "size": D("0.0125"), "price": None, "tif": "IOC", "sl": D("27300.25"), "tp": D("27400.5"),
 }  # fmt: skip
 LIMIT: dict[str, Any] = {**MARKET, "price": D("27320.75"), "tif": "GTC"}
 ON_MARKET = Fields(
-    order_type="market", size=D("0.0125"), unit="NQ", price=None, tif="IOC", reduce_only=False, leverage=10,
+    order_type="market", size=D("0.0125"), unit="NAS100-PERP", price=None, tif="IOC", reduce_only=False, leverage=10,
     exits_on=True, exits_unit="price", exits_as_limit=False, tp=D("27400.5"), sl=D("27300.25"),
     order_value=D("341.67"),
 )  # fmt: skip
@@ -180,7 +180,7 @@ def test_reduce_only_is_left_alone_when_disabled_and_cleared_when_enabled(show: 
     ],
 )  # fmt: skip
 def test_read_reports_what_the_page_shows(show: Open, start: dict[str, Any], expected: dict[str, Any]) -> None:
-    blank = Fields("market", None, "NQ", None, "IOC", False, 10, True, "price", False, None, None, D("0.00"))
+    blank = Fields("market", None, "NAS100-PERP", None, "IOC", False, 10, True, "price", False, None, None, D("0.00"))
     vest = show(**start)
     assert vest.form.read() == replace(blank, **expected)
     assert vest.log() == []
@@ -306,7 +306,20 @@ def test_fill_refuses_a_control_that_ignores_the_click(
 def test_fill_refuses_a_list_that_keeps_its_old_choice(show: Open) -> None:
     vest = show(unit="USD")
     vest.js("effects.unit = () => set({ unit: 'USD' })")
-    with pytest.raises(FormError, match="size-unit-select shows 'USD', not 'NQ'"):
+    with pytest.raises(FormError, match="size-unit-select shows 'USD', not 'NAS100-PERP'"):
+        vest.fill(MARKET)
+
+
+def test_fill_steps_a_toggling_size_unit_to_the_market_s_own(show: Open) -> None:
+    vest = show(unitToggle=True, unit="USD")
+    vest.fill(MARKET)
+    assert vest.form.read() == ON_MARKET
+
+
+def test_fill_refuses_a_toggle_that_never_shows_the_unit(show: Open) -> None:
+    vest = show(unitToggle=True, unit="USD")
+    vest.js("OPTIONS.unit = () => ['USD', 'BTC-PERP']")
+    with pytest.raises(FormError, match="size-unit-toggle shows 'USD', not 'NAS100-PERP'"):
         vest.fill(MARKET)
 
 

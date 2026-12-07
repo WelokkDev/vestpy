@@ -13,8 +13,6 @@ from vestpy.trade.account import Order, Position
 
 Side = Literal["buy", "sell"]
 
-TAKER_FEE = Decimal("0.000025")
-
 
 class Refused(Exception):
     """Not sent: the order or the page failed a check."""
@@ -107,7 +105,8 @@ def worst_loss(entry: Entry, market: Market, limits: Limits, book: TopOfBook) ->
     """
     bid, ask = Decimal(book.bid), Decimal(book.ask)
     buying = entry.side == "buy"
-    step, tick = trading(market).size_step, Decimal(market.book_step)
+    terms = trading(market)
+    step, tick = terms.size_step, Decimal(market.book_step)
     if entry.size <= 0 or entry.size % step:
         raise Refused(f"size {entry.size} isn't a positive multiple of {step}")
     if entry.size > limits.max_size:
@@ -132,7 +131,7 @@ def worst_loss(entry: Entry, market: Market, limits: Limits, book: TopOfBook) ->
         raise Refused(f"the stop {entry.sl} is on the wrong side of {nearest}")
     if entry.tp is not None and (entry.tp <= fill if buying else entry.tp >= fill):
         raise Refused(f"the target {entry.tp} is on the wrong side of {fill}")
-    loss = abs(fill - entry.sl) * entry.size + (fill + entry.sl) * entry.size * TAKER_FEE
+    loss = abs(fill - entry.sl) * entry.size + (fill + entry.sl) * entry.size * terms.taker_fee
     if loss > limits.max_loss:
         raise Refused(f"the stop would lose ${loss:.2f}, over the limit of ${limits.max_loss}")
     return loss

@@ -13,10 +13,11 @@ import threading
 import time
 from collections.abc import Callable
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 from vestpy.cdp import Target
-from vestpy.markets import NQ
+from vestpy.markets import Market, from_list
 from vestpy.prices.stream import PriceStream, setting
 from vestpy.trade import Entry, Limits, Trader
 from vestpy.trade.events import Emitter, Event
@@ -25,7 +26,19 @@ from vestpy.trade.form import Fields, OrderForm
 from vestpy.trade.page_thread import PageThread
 
 D = Decimal
-TAB = Target("tab1", "https://next.vestmarkets.com/trade/NQ-PERP", "NQ", "ws://127.0.0.1:9222/x")
+# Vest's market list as the page downloads it, cut to NAS100-PERP and BTC-PERP.
+MARKET_LIST = (Path(__file__).parent / "exchange_info.json").read_text()
+
+
+def listed(name: str) -> Market:
+    """A market as `connect()` looks it up."""
+    market = from_list(MARKET_LIST, name)
+    assert market is not None
+    return market
+
+
+NQ = listed("NAS100-PERP")
+TAB = Target("tab1", "https://next.vestmarkets.com/trade/NAS100-PERP", "NQ", "ws://127.0.0.1:9222/x")
 LIMITS = Limits(account="Account 02 Instant", max_size=D("0.001"), max_loss=D("1"), max_leverage=10)
 PRIVATE = "3.1042"
 
@@ -86,7 +99,7 @@ class FakeForm(OrderForm):
     def __init__(self, feed: LiveFeed) -> None:
         self.feed = feed
         self.shown = "02 Account 02 Instant"
-        self.at = "/trade/NQ-PERP"
+        self.at = "/trade/NAS100-PERP"
         self.counts = {"active-positions": 0, "open-orders": 0}
         self.money = (D("0"), D("0"))
         self.left = D("8.90")

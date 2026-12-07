@@ -7,16 +7,16 @@ from contextlib import ExitStack, contextmanager
 
 from vestpy.awake import KeepAwake
 from vestpy.cdp import DEBUG_PORT, list_targets
-from vestpy.markets import NQ, Market
 from vestpy.trade.events import Connected, Emitter, Event, Note
 from vestpy.trade.feed import LiveFeed
 from vestpy.trade.health_watch import HealthWatch
-from vestpy.trade.page import find_tab, open_form
+from vestpy.trade.page import find_tab, look_up, open_form
 from vestpy.trade.page_thread import PageThread
 from vestpy.trade.rules import Limits, Refused
+from vestpy.trade.tab_hold import TabHold
 from vestpy.trade.trader import Trader
 
-__all__ = ["connect", "find_tab"]
+__all__ = ["connect", "find_tab", "look_up"]
 
 READY_S = 30.0
 HISTORY_WAIT_S = 10.0
@@ -35,12 +35,16 @@ def connect(
     limits: Limits,
     *,
     live: bool = False,
-    market: Market = NQ,
+    market: str = "NAS100-PERP",
     port: int = DEBUG_PORT,
     on_event: Callable[[Event], None] | None = None,
     prices: str | None = None,
 ) -> Generator[Trader]:
-    """Attach to your own logged-in tab and refresh it once.
+    """Attach to your own logged-in tab on `market`, named as the page shows it, and refresh it
+    twice: once to read the market's details from the list the page downloads (`look_up`),
+    once to see the account socket open. Anyone else's refresh would break it, so for as long
+    as it is connected it holds the tab (`vestpy.trade.tab_hold`): a price watch or a second
+    `connect` on that tab refuses.
 
     `on_event` hears every event, on vestpy's threads: see `vestpy.trade.events`. That
     includes HealthChanged, from a watch on `trader.health()`: see `vestpy.trade.health_watch`.
@@ -62,54 +66,56 @@ def connect(
 
     emit = Emitter(print_but_ticks if on_event is None else on_event)
     target = find_tab(list_targets(port), market)
-    page_thread = PageThread()
-    stream = None if chosen is None else PriceStream(chosen, market, emit)
-    feed = LiveFeed(target, market, emit=emit, on_change=page_thread.wake, prices=stream)
-    cleanup = ExitStack()
-    awake = KeepAwake(lambda words: emit(Note(words)))
-    page_thread.start()
-    try:
-        awake.start()
-        form = page_thread.run(lambda: open_form(port, target.url, cleanup))
-        feed.start()
-        if feed.wait_for(lambda: feed.problem() is None or None, READY_S) is None:
-            raise Refused(f"the page isn't ready: {feed.problem()}")
-        page_thread.run(form.wait_loaded)
-        trader = Trader(form, feed, limits, market, page_thread=page_thread, live=live, emit=emit)
-        if stream is not None:
-            emit(Note(f"prices: {stream.setting}"))
-        if stream is not None and feed.wait_for(lambda: stream.history_done or None, HISTORY_WAIT_S) is None:
-            interval = stream.setting.interval
-            emit(Note(
-                f"prices: no {interval} history yet: the page loads the chart's own interval (often 1m too),"
-                f" and the chart isn't on {interval}. Set it, and the history follows."
-            ))
-        if stream is not None and stream.needs_trades:
-            # not while an entry works: it shares the page's thread with the trigger watch
-            keeper = TradesTab(stream, form.show_trades, emit, may_click=lambda: not feed.book_off and trader.working is None)
-            page_thread.run(keeper.keep, doing="showing the Trades tab")
-            page_thread.idle = _then(page_thread.idle, keeper.keep)
-            page_thread.idle_doing = "the working entry, or the Trades tab"
-        emit(Connected(page_thread.run(form.account), live, awake.holding))
-        watch = HealthWatch(trader.health, emit)
-        watch.start()
+    with TabHold(port, market):
+        traded = look_up(target, market)
+        page_thread = PageThread()
+        stream = None if chosen is None else PriceStream(chosen, traded, emit)
+        feed = LiveFeed(target, traded, emit=emit, on_change=page_thread.wake, prices=stream)
+        cleanup = ExitStack()
+        awake = KeepAwake(lambda words: emit(Note(words)))
+        page_thread.start()
         try:
-            yield trader
-        finally:
-            watch.stop()  # leaving on purpose isn't news
+            awake.start()
+            form = page_thread.run(lambda: open_form(port, target.url, cleanup))
+            feed.start()
+            if feed.wait_for(lambda: feed.problem() is None or None, READY_S) is None:
+                raise Refused(f"the page isn't ready: {feed.problem()}")
+            page_thread.run(form.wait_loaded)
+            trader = Trader(form, feed, limits, traded, page_thread=page_thread, live=live, emit=emit)
+            if stream is not None:
+                emit(Note(f"prices: {stream.setting}"))
+            if stream is not None and feed.wait_for(lambda: stream.history_done or None, HISTORY_WAIT_S) is None:
+                interval = stream.setting.interval
+                emit(Note(
+                    f"prices: no {interval} history yet: the page loads the chart's own interval (often 1m too),"
+                    f" and the chart isn't on {interval}. Set it, and the history follows."
+                ))
+            if stream is not None and stream.needs_trades:
+                # not while an entry works: it shares the page's thread with the trigger watch
+                keeper = TradesTab(stream, form.show_trades, emit, may_click=lambda: not feed.book_off and trader.working is None)
+                page_thread.run(keeper.keep, doing="showing the Trades tab")
+                page_thread.idle = _then(page_thread.idle, keeper.keep)
+                page_thread.idle_doing = "the working entry, or the Trades tab"
+            emit(Connected(page_thread.run(form.account), live, awake.holding))
+            watch = HealthWatch(trader.health, emit)
+            watch.start()
             try:
-                trader.leave()
-            except Exception as e:  # don't hide why the caller is leaving
-                emit(Note(f"leaving didn't work ({type(e).__name__}: {e}); check the form on the page"))
-    finally:
-        page_thread.idle = lambda: None
-        try:
-            page_thread.run(cleanup.close)
-        finally:
-            try:
-                page_thread.stop()
-                feed.stop()
-                if feed.ident is not None:
-                    feed.join(5)
+                yield trader
             finally:
-                awake.stop()
+                watch.stop()  # leaving on purpose isn't news
+                try:
+                    trader.leave()
+                except Exception as e:  # don't hide why the caller is leaving
+                    emit(Note(f"leaving didn't work ({type(e).__name__}: {e}); check the form on the page"))
+        finally:
+            page_thread.idle = lambda: None
+            try:
+                page_thread.run(cleanup.close)
+            finally:
+                try:
+                    page_thread.stop()
+                    feed.stop()
+                    if feed.ident is not None:
+                        feed.join(5)
+                finally:
+                    awake.stop()

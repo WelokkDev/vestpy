@@ -125,6 +125,11 @@ class Trader:
         """The armed stop entry or resting limit, if any. Takes no lock."""
         return self._working
 
+    @property
+    def instrument(self) -> Market:
+        """The market it trades, as Vest's list gave it."""
+        return self._market
+
     def _halt(self, why: str) -> NoReturn:
         self.halted = self.halted or why
         self._emit(Halt(why))

@@ -19,6 +19,7 @@ from rig import (
     LIMIT_RESTS,
     LIMITS,
     NOT_FILLED,
+    NQ,
     PLACED,
     PRIVATE,
     TAB,
@@ -34,7 +35,7 @@ from rig import (
 )
 
 from vestpy.fields import UnexpectedShape
-from vestpy.markets import GOLD, NQ
+from vestpy.markets import GOLD
 from vestpy.messages import TopOfBook
 from vestpy.trade import Entry, Halted, Limits, Refused, Rejected, Trader
 from vestpy.trade.account import AccountState, parse_account

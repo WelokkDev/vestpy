@@ -41,6 +41,14 @@ lines, damaged = read_drop(done.path)
 
 Vest's page sends prints only while its **Trades** tab is open, so leave it open.
 
+### Markets
+
+Name the market as the page shows it: `market="NAS100-PERP"` (the default) or `"BTC-PERP"`,
+with its tab open at `/trade/<name>`. vestpy reads the rest (Vest's symbol, the price tick,
+the size step, the fee) from the market list the page downloads when the tab is refreshed,
+read back from Chrome, so nothing about a market is typed into vestpy and nothing extra is
+asked of Vest. It refuses if no tab is on that market or Vest lists no such market.
+
 ### Live prices
 
 Off unless asked for, and written nowhere. One setting picks what comes, as events:
@@ -53,7 +61,7 @@ Off unless asked for, and written nowhere. One setting picks what comes, as even
 
 ```python
 from vestpy.prices import watch            # prices only: no login, no orders
-with watch("5m", on_event=inbox.put):
+with watch("5m", market="BTC-PERP", on_event=inbox.put):
     ...
 
 from vestpy.trade import connect           # or beside the trader
@@ -62,9 +70,11 @@ with connect(limits, prices="5m", on_event=inbox.put) as trader:
 ```
 
 The history is read back from Chrome as the page loads, so nothing extra is asked of Vest.
-`connect` reloads the page anyway; `watch` does only with `history=True` (`--history` in the
-terminal), since a reload breaks a trader connected to the same tab. Vest has no history for
-bars built from trades.
+Both refresh the tab once to read the market list; `connect` refreshes it once more anyway,
+and `watch` only with `history=True` (`--history` in the terminal). A refresh breaks a trader
+connected to the same tab, so a trader holds its tab for as long as it is connected: `watch`
+and a second `connect` on that tab refuse instead of refreshing it. Get prices beside a
+trader from `connect(prices=...)`. Vest has no history for bars built from trades.
 
 Health (`HealthChanged`, `trader.health()`) says when prices stop and why: the Trades tab
 closed (vestpy clicks it again, never while an entry is working), the chart on another

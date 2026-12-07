@@ -1,12 +1,14 @@
-"""Watch NQ's prices in the terminal, from the Vest tab open in Vest Chrome. For debugging.
+"""Watch a market's prices in the terminal, from its Vest tab open in Vest Chrome. For debugging.
 
     uv run python -m vestpy.prices --ticks       # every bid/ask change and every trade
     uv run python -m vestpy.prices --bars 5m     # Vest's chart candles: the chart must show 5m
     uv run python -m vestpy.prices --bars 1m --history   # first the 1m candles the chart loads (reloads the tab)
     uv run python -m vestpy.prices --bars 1s     # built from trades
+    uv run python -m vestpy.prices --ticks --market BTC-PERP   # another market, named as the page shows it
 
-Needs no login, places no orders, writes nothing. --history reloads the tab, which breaks a
-trader connected to it.
+Needs no login, places no orders, writes nothing. It reloads the tab once to read the market
+from Vest's list, and --history once more. A reload breaks a trader connected to the tab, so
+while one is connected this refuses.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from vestpy.trade.rules import Refused
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m vestpy.prices",
-        description="Watch NQ's live prices from the open Vest tab. Writes nothing.",
+        description="Watch a market's live prices from its open Vest tab. Writes nothing.",
     )
     which = parser.add_mutually_exclusive_group(required=True)
     which.add_argument("--ticks", action="store_true", help="every bid/ask change and every trade (clicks the Trades tab)")
@@ -37,13 +39,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--history", action="store_true",
-        help="for chart candles: reload the tab once, to start with the candles the chart loads."
-        " Breaks a trader connected to the same tab",
+        help="for chart candles: reload the tab once more, to start with the candles the chart loads",
     )
+    parser.add_argument("--market", default="NAS100-PERP", help="as the page names it (default NAS100-PERP)")
     parser.add_argument("--port", type=int, default=DEBUG_PORT, help="Vest Chrome's debugging port")
     args = parser.parse_args(argv)
     try:
-        with watch("ticks" if args.ticks else args.bars, history=args.history, port=args.port) as watching:
+        with watch("ticks" if args.ticks else args.bars, history=args.history, market=args.market, port=args.port) as watching:
             while (why := watching.ended()) is None:
                 time.sleep(0.5)
             log(f"stopped: {why}")

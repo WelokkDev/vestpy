@@ -30,6 +30,7 @@ NUMBER = re.compile(r"\$?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)")
 TRADES_TAB = "activity-tab-trades"  # beside the chart, next to Book
 QUICK_MS = 300  # all `show_trades` gives the page for a step
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+UNIT_CONTROLS = ("size-unit-select", "size-unit-toggle")  # a list on some markets, a toggle on others
 
 
 class FormError(Refused):
@@ -258,10 +259,31 @@ class OrderForm:
         if not self._until(lambda: self._text(test_id) == option):
             raise FormError(f"{test_id} shows {self._text(test_id)!r}, not {option!r}")
 
+    def _unit_control(self) -> str:
+        def present() -> list[str]:
+            return [c for c in UNIT_CONTROLS if self._page.get_by_test_id(c).count() == 1]
+
+        if not self._until(lambda: len(present()) == 1):
+            raise FormError(f"expected one size-unit control, found {present() or 'none'}")
+        return present()[0]
+
+    def _choose_unit(self, unit: str) -> None:
+        control = self._unit_control()
+        if control == "size-unit-select":
+            self._choose(control, unit)
+            return
+        clicks = 0
+        while self._text(control) != unit:
+            if clicks == 2:
+                raise FormError(f"{control} shows {self._text(control)!r}, not {unit!r}")
+            self._click(self._one(control), f"clicking {control}")
+            clicks += 1
+            self._until(lambda: self._text(control) == unit)
+
     def fill(self, entry: Entry, unit: str) -> None:
         """Fill in the order Vest gets: a stop entry's trigger stays with the trader."""
         self._tab(f"ordertype-tab-{entry.order_type}")
-        self._choose("size-unit-select", unit)
+        self._choose_unit(unit)
         self._choose("tif-select", entry.tif)
         if self._flag("reduce-only-checkbox", "aria-checked"):
             self._check("reduce-only-checkbox", False)
@@ -287,7 +309,7 @@ class OrderForm:
         return Fields(
             order_type="limit" if limit else "market",
             size=self._value("size-input"),
-            unit=self._text("size-unit-select"),
+            unit=self._text(self._unit_control()),
             price=self._value("price-input") if limit else None,
             tif=self._text("tif-select"),
             reduce_only=self._flag("reduce-only-checkbox", "aria-checked"),

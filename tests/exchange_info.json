@@ -1,0 +1,77 @@
+{
+ "symbols": [
+  {
+   "assetId": 0,
+   "symbol": "BTC-PERP",
+   "displayName": "Vest BTC Perpetual Future",
+   "displaySymbol": "BTC-PERP",
+   "base": "BTC",
+   "quote": "USDC",
+   "sizeDecimals": 4,
+   "priceDecimals": 1,
+   "fundedInitMarginRatio": "0.04000000",
+   "capitalInitMarginRatio": "0.04000000",
+   "capitalPlans": [],
+   "initMarginRatio": "0.02000000",
+   "maintMarginRatio": "0.01000000",
+   "takerFee": "0.00010000",
+   "makerFee": "0.00000000",
+   "isolated": false,
+   "asset": "crypto",
+   "tradingStatus": "TRADING",
+   "capitalTradingStatus": "TRADING",
+   "tickSizes": [
+    "0.1",
+    "1",
+    "10",
+    "100"
+   ],
+   "defaultTickSize": "0.1",
+   "minTickSize": "0.1",
+   "imageUrl": "https://s3-symbol-logo.tradingview.com/crypto/XTVCBTC--big.svg",
+   "categories": [],
+   "lastMid": {
+    "price": "46631",
+    "time": 1796602213414
+   },
+   "listedAt": 1775654421576
+  },
+  {
+   "assetId": 103,
+   "symbol": "NDX-USD-PERP",
+   "displayName": "Vest NAS100 Perpetual Future",
+   "displaySymbol": "NAS100-PERP",
+   "base": "NDX-USD",
+   "quote": "USDC",
+   "sizeDecimals": 4,
+   "priceDecimals": 2,
+   "fundedInitMarginRatio": "0.02000000",
+   "capitalInitMarginRatio": "0.02000000",
+   "capitalPlans": [],
+   "initMarginRatio": "0.02000000",
+   "maintMarginRatio": "0.01000000",
+   "takerFee": "0.00002500",
+   "makerFee": "0.00000000",
+   "isolated": false,
+   "asset": "stock",
+   "tradingStatus": "TRADING",
+   "capitalTradingStatus": "TRADING",
+   "tickSizes": [
+    "0.25",
+    "2.5",
+    "25"
+   ],
+   "defaultTickSize": "0.25",
+   "minTickSize": "0.25",
+   "imageUrl": "https://s3-symbol-logo.tradingview.com/indices/nasdaq-100--big.svg",
+   "categories": [
+    "index"
+   ],
+   "lastMid": {
+    "price": "27075.125",
+    "time": 1796602213290
+   },
+   "listedAt": 1775654421576
+  }
+ ]
+}

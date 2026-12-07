@@ -10,7 +10,7 @@ import threading
 import time
 from contextlib import ExitStack
 from decimal import Decimal
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 from rig import FILLED, LIMITS, PLACED, TAB, Rig, account_msg, arm_stop, book_msg, hear
@@ -19,7 +19,7 @@ from vestpy.cdp import Target
 from vestpy.channels import Channels
 from vestpy.downloads import Downloads
 from vestpy.fields import UnexpectedShape
-from vestpy.markets import NQ
+from vestpy.markets import NQ, Market
 from vestpy.messages import Candle, ExactPrint, parse_exact_prints, parse_kline, parse_kline_rows
 from vestpy.prices import Bar, History, Quote, TapePrint, Watching, setting, watch
 from vestpy.prices.bars import ChartBars, PrintBars
@@ -28,6 +28,8 @@ from vestpy.prices.stream import CHART_GRACE_S, PriceStream
 from vestpy.trade.events import Event, HealthChanged, Note
 from vestpy.trade.feed import LiveFeed
 from vestpy.trade.health_watch import HealthWatch
+from vestpy.trade.rules import Refused
+from vestpy.trade.tab_hold import TabHold
 
 D = Decimal
 PUBLIC = "53.1"  # the page's public socket
@@ -850,7 +852,7 @@ def test_candle_downloads_are_read_exactly_as_numbers_or_text() -> None:
             parse_kline_rows(bad, 60_000)
 
 
-def test_watch_reloads_only_for_history() -> None:
+def test_a_feed_without_the_account_reloads_only_when_told() -> None:
     assert "Page.reload" in LiveFeed(TAB, NQ, account=False, reload=True).commands
     assert "Page.reload" not in LiveFeed(TAB, NQ, account=False).commands
 
@@ -866,8 +868,12 @@ def test_no_history_asked_for_means_none_comes_even_when_the_page_loads_candles_
     assert [(type(e).__name__, getattr(e, "start_ms", None)) for e in events] == [("Bar", 60_000)]
 
 
+def listed_nq(_target: Target, _name: str) -> Market:
+    return NQ
+
+
 @pytest.mark.parametrize("history", [True, False])
-def test_watch_reloads_the_tab_exactly_when_its_stream_waits_for_history(monkeypatch: pytest.MonkeyPatch, history: bool) -> None:
+def test_watch_refreshes_the_tab_again_exactly_when_its_stream_waits_for_history(monkeypatch: pytest.MonkeyPatch, history: bool) -> None:
     from vestpy.prices import watch
 
     def one_tab(_port: int) -> list[Target]:
@@ -877,12 +883,35 @@ def test_watch_reloads_the_tab_exactly_when_its_stream_waits_for_history(monkeyp
 
     watch_module = importlib.import_module("vestpy.prices.watch")  # the package's `watch` is the function
     monkeypatch.setattr(watch_module, "list_targets", one_tab)
+    monkeypatch.setattr(watch_module, "look_up", listed_nq)
     monkeypatch.setattr(LiveFeed, "start", attach_nothing)
     events: list[Event] = []
     with watch("1m", history=history, on_event=events.append) as watching:
         assert ("Page.reload" in watching.feed.commands) is history
         assert watching.stream.history_done is not history
     assert any("reloaded the tab" in str(e) for e in events) is history
+
+
+@pytest.mark.parametrize(("prices", "history"), [("ticks", False), ("1m", True)])
+def test_watch_refuses_rather_than_refresh_a_tab_a_trader_holds(monkeypatch: pytest.MonkeyPatch, prices: str, history: bool) -> None:
+    from vestpy.prices import watch
+
+    def two_tabs(_port: int) -> list[Target]:
+        return [TAB, Target("tab2", "https://next.vestmarkets.com/trade/BTC-PERP", "BTC", "ws://127.0.0.1:9222/y")]
+
+    def refresh(_target: Target, _name: str) -> NoReturn:
+        raise AssertionError("the tab was refreshed")
+
+    watch_module = importlib.import_module("vestpy.prices.watch")
+    monkeypatch.setattr(watch_module, "list_targets", two_tabs)
+    monkeypatch.setattr(watch_module, "look_up", refresh)
+    with TabHold(9222, "NAS100-PERP"):
+        with pytest.raises(Refused, match=r"a trader \(pid \d+\) is connected to this tab"):
+            with watch(prices, history=history, on_event=lambda _event: None):
+                pass
+        with pytest.raises(AssertionError, match="the tab was refreshed"):  # another market's tab is free
+            with watch(prices, history=history, market="BTC-PERP", on_event=lambda _event: None):
+                pass
 
 
 def test_nothing_touches_the_page_once_playwright_has_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -909,6 +938,7 @@ def test_nothing_touches_the_page_once_playwright_has_stopped(monkeypatch: pytes
 
     watch_module = importlib.import_module("vestpy.prices.watch")
     monkeypatch.setattr(watch_module, "list_targets", one_tab)
+    monkeypatch.setattr(watch_module, "look_up", listed_nq)
     monkeypatch.setattr(watch_module, "open_form", fake_playwright)
     monkeypatch.setattr(watch_module, "TradesTab", functools.partial(TradesTab, every_s=0))  # a look every step
     monkeypatch.setattr(LiveFeed, "start", attach_nothing)
@@ -950,7 +980,7 @@ def _watching(prices: str, events: list[Event]) -> Watching:
     return Watching(stream, LiveFeed(TAB, NQ, account=False, prices=stream), None)
 
 
-def test_watch_leaves_the_tab_alone_unless_asked_for_history() -> None:
+def test_watch_asks_for_no_history_unless_told() -> None:
     assert inspect.signature(watch).parameters["history"].default is False
 
 

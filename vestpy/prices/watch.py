@@ -7,7 +7,6 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
 from vestpy.cdp import DEBUG_PORT, list_targets
-from vestpy.markets import NQ, Market
 from vestpy.prices.keeper import TradesTab
 from vestpy.prices.stream import PriceStream, setting
 from vestpy.trade.events import Emitter, Event, Note, print_event
@@ -15,8 +14,10 @@ from vestpy.trade.feed import LiveFeed
 from vestpy.trade.form import OrderForm
 from vestpy.trade.health import Health, Reason, assess
 from vestpy.trade.health_watch import HealthWatch
-from vestpy.trade.page import find_tab, open_form
+from vestpy.trade.page import find_tab, look_up, open_form
 from vestpy.trade.page_thread import PageThread
+from vestpy.trade.rules import Refused
+from vestpy.trade.tab_hold import trader_on
 
 BUSY_AFTER_S = 10.0
 
@@ -52,23 +53,31 @@ def watch(
     prices: str,
     *,
     history: bool = False,
-    market: Market = NQ,
+    market: str = "NAS100-PERP",
     port: int = DEBUG_PORT,
     on_event: Callable[[Event], None] = print_event,
 ) -> Generator[Watching]:
     """Watch `prices`: "ticks", or bars such as "1s" or "5m" (see `vestpy.prices.stream`).
 
-    `on_event` runs on vestpy's threads: keep it quick. `history` reloads the tab once, which
-    breaks a trader connected to the same tab.
+    `market` is named as the page shows it. The tab is refreshed once to read the market from
+    Vest's list (`look_up`), and once more with `history`. A refresh breaks a trader connected
+    to the same tab, so while one is (`vestpy.trade.tab_hold`) this refuses.
+    `on_event` runs on vestpy's threads: keep it quick.
     """
     chosen = setting(prices)
     emit = Emitter(on_event)
     target = find_tab(list_targets(port), market)
-    stream = PriceStream(chosen, market, emit, history=history)
+    if (trader := trader_on(port, market)) is not None:
+        raise Refused(
+            f"a trader ({trader}) is connected to this tab, and a price watch refreshes it:"
+            " get prices from that trader (connect(prices=...)), or stop it first"
+        )
+    watched = look_up(target, market)
+    stream = PriceStream(chosen, watched, emit, history=history)
     page_thread = PageThread() if chosen.needs_trades else None
     reload = not stream.history_done
     feed = LiveFeed(
-        target, market, account=False, prices=stream, emit=emit, reload=reload,
+        target, watched, account=False, prices=stream, emit=emit, reload=reload,
         on_change=(lambda: None) if page_thread is None else page_thread.wake,
     )
     cleanup = ExitStack()

@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from rig import NQ
 
 from vestpy.cdp import Target
-from vestpy.markets import NQ
 from vestpy.trade import Halted, Limits, Trader
 from vestpy.trade.events import Event, Sent, Triggered
 from vestpy.trade.feed import LiveFeed
@@ -37,7 +37,7 @@ LIMITS = Limits(account="Account 02 Instant", max_size=D("0.001"), max_loss=D("1
 
 class ReplicaForm(OrderForm):
     def path(self) -> str:  # the replica is a page with no address
-        return "/trade/NQ-PERP"
+        return "/trade/NAS100-PERP"
 
 
 def _hear(feed: LiveFeed, socket: str, payload: dict[str, Any]) -> None:
