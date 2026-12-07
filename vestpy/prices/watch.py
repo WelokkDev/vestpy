@@ -60,8 +60,10 @@ def watch(
     """Watch `prices`: "ticks", or bars such as "1s" or "5m" (see `vestpy.prices.stream`).
 
     `market` is named as the page shows it. The tab is refreshed once to read the market from
-    Vest's list (`look_up`), and once more with `history`. A refresh breaks a trader connected
-    to the same tab, so while one is (`vestpy.trade.tab_hold`) this refuses.
+    Vest's list (`look_up`), and once more with `history`. A refresh could land in the middle of
+    a trader's click on the same tab, so while one is connected (`vestpy.trade.tab_hold`) this
+    refuses. It never refreshes after that: chart candles missed while the page reconnects are
+    filled only if the page loads them again by itself, and told as `Missing` otherwise.
     `on_event` runs on vestpy's threads: keep it quick.
     """
     chosen = setting(prices)

@@ -9,6 +9,7 @@ from vestpy.awake import KeepAwake
 from vestpy.cdp import DEBUG_PORT, list_targets
 from vestpy.trade.events import Connected, Emitter, Event, Note
 from vestpy.trade.feed import LiveFeed
+from vestpy.trade.form import OrderForm
 from vestpy.trade.health_watch import HealthWatch
 from vestpy.trade.page import find_tab, look_up, open_form
 from vestpy.trade.page_thread import PageThread
@@ -20,6 +21,7 @@ __all__ = ["connect", "find_tab", "look_up"]
 
 READY_S = 30.0
 HISTORY_WAIT_S = 10.0
+RESYNC_WAIT_S = 30.0
 
 
 def _then(first: Callable[[], None], second: Callable[[], None]) -> Callable[[], None]:
@@ -28,6 +30,14 @@ def _then(first: Callable[[], None], second: Callable[[], None]) -> Callable[[],
         second()
 
     return both
+
+
+def _refresh(form: OrderForm, feed: LiveFeed) -> None:
+    """Refresh the tab, then wait for the feed to check the account on the page's new socket, so
+    the trader's next call finds it settled rather than reconnecting."""
+    checked = feed.resyncs
+    form.reload()
+    feed.wait_for(lambda: True if feed.resyncs > checked or feed.pending is not None else None, RESYNC_WAIT_S)
 
 
 @contextmanager
@@ -42,9 +52,9 @@ def connect(
 ) -> Generator[Trader]:
     """Attach to your own logged-in tab on `market`, named as the page shows it, and refresh it
     twice: once to read the market's details from the list the page downloads (`look_up`),
-    once to see the account socket open. Anyone else's refresh would break it, so for as long
-    as it is connected it holds the tab (`vestpy.trade.tab_hold`): a price watch or a second
-    `connect` on that tab refuses.
+    once to see the account socket open. Anyone else's refresh could land in the middle of its
+    clicks, so for as long as it is connected it holds the tab (`vestpy.trade.tab_hold`): a
+    price watch or a second `connect` on that tab refuses.
 
     `on_event` hears every event, on vestpy's threads: see `vestpy.trade.events`. That
     includes HealthChanged, from a watch on `trader.health()`: see `vestpy.trade.health_watch`.
@@ -54,11 +64,13 @@ def connect(
     (`vestpy.awake`), and `Connected` says whether it could.
 
     `prices` turns on a price stream: "ticks", or bars such as "1s" or "5m" (see
-    `vestpy.prices`). For a chart interval it waits up to HISTORY_WAIT_S for the History.
+    `vestpy.prices`). For a chart interval it waits up to HISTORY_WAIT_S for the History, and
+    when the page reconnects without loading the chart's candles again, it refreshes the tab
+    once, while no entry is working and the account is checked, so the candles missed are filled.
     Without `on_event`, ticks aren't printed: printing runs on the thread that keeps the bid/ask.
     """
     # Imported here: vestpy.prices imports vestpy.trade.
-    from vestpy.prices.keeper import TradesTab
+    from vestpy.prices.keeper import ChartRefresh, TradesTab
     from vestpy.prices.stream import PriceStream, setting
 
     chosen = None if prices is None else setting(prices)  # fails before anything is touched
@@ -69,7 +81,7 @@ def connect(
     with TabHold(port, market):
         traded = look_up(target, market)
         page_thread = PageThread()
-        stream = None if chosen is None else PriceStream(chosen, traded, emit)
+        stream = None if chosen is None else PriceStream(chosen, traded, emit, refreshes=chosen.kind == "chart")
         feed = LiveFeed(target, traded, emit=emit, on_change=page_thread.wake, prices=stream)
         cleanup = ExitStack()
         awake = KeepAwake(lambda words: emit(Note(words)))
@@ -96,6 +108,13 @@ def connect(
                 page_thread.run(keeper.keep, doing="showing the Trades tab")
                 page_thread.idle = _then(page_thread.idle, keeper.keep)
                 page_thread.idle_doing = "the working entry, or the Trades tab"
+            if stream is not None and stream.refreshes:
+                refresher = ChartRefresh(
+                    stream, lambda: _refresh(form, feed), emit,
+                    may_refresh=lambda: trader.working is None and trader.halted is None and feed.problem() is None,
+                )
+                page_thread.idle = _then(page_thread.idle, refresher.keep)
+                page_thread.idle_doing = "the working entry, or refreshing the tab for missed candles"
             emit(Connected(page_thread.run(form.account), live, awake.holding))
             watch = HealthWatch(trader.health, emit)
             watch.start()

@@ -11,10 +11,14 @@ Off unless asked for, and nothing is written anywhere.
         ...
 
 In the terminal: `python -m vestpy.prices --bars 5m`, or `--ticks`. Settings: `vestpy.prices.stream`.
+After the page reconnects, missed chart candles come as `Filled`, and what can't be had as `Missing`.
 """
 
-from vestpy.prices.events import Bar, History, Quote, TapePrint
+from vestpy.prices.events import Bar, Filled, History, Missing, Quote, TapePrint
 from vestpy.prices.stream import CHART_INTERVALS, PriceStream, Setting, setting
 from vestpy.prices.watch import Watching, watch
 
-__all__ = ["CHART_INTERVALS", "Bar", "History", "PriceStream", "Quote", "Setting", "TapePrint", "Watching", "setting", "watch"]
+__all__ = [
+    "CHART_INTERVALS", "Bar", "Filled", "History", "Missing", "PriceStream", "Quote", "Setting", "TapePrint", "Watching",
+    "setting", "watch",
+]

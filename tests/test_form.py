@@ -871,3 +871,17 @@ def test_position_ids_come_from_the_page_and_must_match_its_count(show: Open) ->
     vest.js(f"document.querySelector('[data-testid=\"position-close-{A}\"]').remove()")
     with pytest.raises(FormError, match="counts 2"):
         vest.form.position_ids()
+
+
+def test_reload_refreshes_the_tab_and_waits_for_the_accounts_figures(browser: Browser) -> None:
+    context = browser.new_context()
+    context.route("https://replica.test/**", lambda route: route.fulfill(body=REPLICA, content_type="text/html"))
+    try:
+        page = context.new_page()
+        page.goto("https://replica.test/trade/NAS100-PERP")
+        page.evaluate("() => { window.before = true }")
+        OrderForm(page, patience_ms=400).reload()
+        assert page.evaluate("() => window.before === undefined")  # a new document
+        assert page.get_by_test_id("trading-power").inner_text() == "$4.98K"
+    finally:
+        context.close()

@@ -55,7 +55,8 @@ class TapePrint(Event):
 @dataclass(frozen=True, slots=True)
 class Bar(Event):
     """A finished bar, start_ms <= t < end_ms. "chart" bars are Vest's candles, which look
-    mid-based; "prints" bars are built from trades. `after_gap`: bars before it may be missing."""
+    mid-based; "prints" bars are built from trades. `after_gap`: bars before it may be missing
+    (a `Missing` before it says which, when the stream knows)."""
 
     symbol: str
     interval: str
@@ -77,6 +78,38 @@ class Bar(Event):
             f"{self.symbol} {self.interval} bar {_clock(self.start_ms)}-{_clock(self.end_ms)}"
             f"  O {self.open}  H {self.high}  L {self.low}  C {self.close}  V {self.volume} ({self.source}{gap})"
         )
+
+
+@dataclass(frozen=True, slots=True)
+class Filled(Event):
+    """Candles the chart's channel missed while it was off (the page reconnecting), from the
+    chart's next candle download, oldest first: Vest's own candles, sent late. Live bars follow on."""
+
+    symbol: str
+    interval: str
+    bars: tuple[Bar, ...]
+
+    def __str__(self) -> str:
+        first, last = self.bars[0], self.bars[-1]
+        return (
+            f"{self.symbol} {self.interval} candles {_clock(first.start_ms)}-{_clock(last.end_ms)} missed while"
+            f" disconnected, filled from the chart's download: {len(self.bars)} bars, last close {last.close}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Missing(Event):
+    """Bars or ticks that can't be had: start_ms <= t < end_ms went unheard, and nothing Vest keeps
+    fills it. `interval` is "ticks" for ticks. The next bar says `after_gap`."""
+
+    symbol: str
+    interval: str
+    start_ms: int
+    end_ms: int
+    why: str
+
+    def __str__(self) -> str:
+        return f"{self.symbol} {self.interval} {_clock(self.start_ms)}-{_clock(self.end_ms)} can't be had: {self.why}"
 
 
 @dataclass(frozen=True, slots=True)

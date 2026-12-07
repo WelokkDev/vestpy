@@ -1,7 +1,10 @@
-"""Keep the page's Trades tab showing: the page sends trades only while it does.
+"""What a price stream needs done on the page, from the page's thread between calls.
 
-It shares the page's thread with the stop-trigger watch, so it waits on nothing, does nothing
-while `may_click` says no, and looks at most every KEEP_EVERY_S.
+- `TradesTab`: keep the Trades tab showing, since the page sends trades only while it does. It
+  shares the thread with the stop-trigger watch, so it waits on nothing, does nothing while
+  `may_click` says no, and looks at most every KEEP_EVERY_S.
+- `ChartRefresh`: refresh the tab once when chart candles were missed and the page hasn't loaded
+  them again by itself, so the reloaded chart downloads them (`PriceStream.wants_refresh`).
 """
 
 from __future__ import annotations
@@ -53,3 +56,29 @@ class TradesTab:
         if self._failing or clicked:
             self._emit(Note("prices: clicked the Trades tab, so the page sends trades" if clicked else "prices: the Trades tab shows"))
         self._failing = False
+
+
+class ChartRefresh:
+    def __init__(
+        self,
+        stream: PriceStream,
+        refresh: Callable[[], None],
+        emit: Callable[[Event], None],
+        *,
+        may_refresh: Callable[[], bool] = lambda: True,
+    ) -> None:
+        self._stream = stream
+        self._refresh = refresh
+        self._emit = emit
+        self._may_refresh = may_refresh
+
+    def keep(self) -> None:
+        stream = self._stream
+        if not stream.wants_refresh() or not self._may_refresh():
+            return
+        stream.refreshing()
+        self._emit(Note("prices: refreshing the tab, so the chart loads the candles it missed while disconnected"))
+        try:
+            self._refresh()
+        except Exception as e:
+            self._emit(Note(f"prices: couldn't refresh the tab ({type(e).__name__}: {e}); check the page"))

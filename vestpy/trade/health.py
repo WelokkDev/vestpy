@@ -52,6 +52,7 @@ Code = Literal[
     "trades_off",  # waiting: the page unsubscribed trades; vestpy clicks its Trades tab
     "no_trades",  # waiting: no trades heard yet
     "no_chart",  # waiting: no candles from the chart on the interval asked for
+    "filling",  # waiting: chart candles were missed; the ones after wait for the chart to load them again
     "chart_interval",  # broken: the chart shows another interval; set it on the page
     "prices_broken",  # broken: a price message vestpy can't read
 ]

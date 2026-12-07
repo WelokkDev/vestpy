@@ -118,6 +118,7 @@ class FakeForm(OrderForm):
         self.submit_error: Exception | None = None
         self.close_error: Exception | None = None
         self.after_close: Callable[[], None] = lambda: None
+        self.on_reload: Callable[[], None] = lambda: None
 
     def say(self, messages: list[dict[str, Any]]) -> None:
         for i, m in enumerate(messages):  # arrives on the feed's thread, shortly after the click
@@ -196,6 +197,10 @@ class FakeForm(OrderForm):
     def press_cancel(self, order_id: str) -> None:
         self.did.append(f"cancel {order_id}")
         self.say(self.on_cancel)
+
+    def reload(self) -> None:
+        self.did.append("reload")
+        self.on_reload()
 
 
 def hear(feed: LiveFeed, payload: dict[str, Any], socket: str = PRIVATE) -> None:

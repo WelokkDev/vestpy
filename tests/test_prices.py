@@ -21,7 +21,7 @@ from vestpy.downloads import Downloads
 from vestpy.fields import UnexpectedShape
 from vestpy.markets import NQ, Market
 from vestpy.messages import Candle, ExactPrint, parse_exact_prints, parse_kline, parse_kline_rows
-from vestpy.prices import Bar, History, Quote, TapePrint, Watching, setting, watch
+from vestpy.prices import Bar, History, Missing, Quote, TapePrint, Watching, setting, watch
 from vestpy.prices.bars import ChartBars, PrintBars
 from vestpy.prices.keeper import TradesTab
 from vestpy.prices.stream import CHART_GRACE_S, PriceStream
@@ -185,30 +185,30 @@ def test_other_messages_change_nothing(payload: str) -> None:
 
 
 def test_chart_candles_are_sent_once_finished_and_never_made_up() -> None:
-    sent_bars: list[Bar] = []
-    bars = ChartBars("NDX-USD-PERP", "1m", sent_bars.append)
+    sent: list[Event] = []
+    bars = ChartBars("NDX-USD-PERP", "1m", sent.append)
 
     def update(previous: int, current: int, close: str = "100") -> None:
         bars.update(parse_kline(chart_msg(previous, current, close), 60_000))
 
     update(0, 60_000)  # the first message only says what is forming
     update(0, 60_000, "100.125")  # still forming
-    assert sent_bars == []
+    assert bars_of(sent) == []
     update(60_000, 120_000, "100.375")
-    [bar] = sent_bars
+    [bar] = bars_of(sent)
     assert (bar.start_ms, bar.end_ms, bar.open, bar.high, bar.low, bar.close, bar.volume) == (60_000, 120_000, D("100"), D("101"), D("99"), D("100.375"), D("5"))
     assert (bar.source, bar.after_gap, bar.interval) == ("chart", False, "1m")
     update(60_000, 120_000)  # an older message changes nothing
     update(240_000, 300_000)  # 120 000 and 180 000 went by unheard
-    assert [(b.start_ms, b.after_gap) for b in sent_bars] == [(60_000, False), (240_000, True)]
+    assert [(b.start_ms, b.after_gap) for b in bars_of(sent)] == [(60_000, False), (240_000, True)]
 
 
 # Bars built from trades
 
 
 def test_bars_from_trades_are_whole_intervals_only() -> None:
-    sent_bars: list[Bar] = []
-    bars = PrintBars("NDX-USD-PERP", "1s", 1000, sent_bars.append, grace_ms=500, start_margin_ms=0)
+    sent: list[Event] = []
+    bars = PrintBars("NDX-USD-PERP", "1s", 1000, sent.append, grace_ms=500, start_margin_ms=0)
     bars.add(a_print(9_000, "1"))  # trades aren't on yet
     bars.start()
     bars.clock(10_250)  # the bar running now is partial
@@ -216,17 +216,17 @@ def test_bars_from_trades_are_whole_intervals_only() -> None:
     for t, px, q in ((11_000, "100", "1"), (11_400, "102", "2"), (11_999, "99", "0.5")):
         bars.add(a_print(t, px, q))
     bars.clock(12_499)
-    assert sent_bars == []
+    assert bars_of(sent) == []
     bars.clock(12_500)
-    [bar] = sent_bars
+    [bar] = bars_of(sent)
     assert (bar.start_ms, bar.end_ms, bar.open, bar.high, bar.low, bar.close, bar.volume, bar.prints) == (
         11_000, 12_000, D("100"), D("102"), D("99"), D("99"), D("3.5"), 3)
     assert (bar.source, bar.after_gap) == ("prints", False)
 
 
 def test_an_interval_without_trades_has_no_bar_and_a_late_trade_marks_a_gap() -> None:
-    sent_bars: list[Bar] = []
-    bars = PrintBars("NDX-USD-PERP", "1s", 1000, sent_bars.append, grace_ms=500, start_margin_ms=0)
+    sent: list[Event] = []
+    bars = PrintBars("NDX-USD-PERP", "1s", 1000, sent.append, grace_ms=500, start_margin_ms=0)
     bars.start()
     bars.clock(10_000)  # 10 000 is a boundary: the bar starting there is still partial
     bars.add(a_print(11_000, "100"))
@@ -234,13 +234,13 @@ def test_an_interval_without_trades_has_no_bar_and_a_late_trade_marks_a_gap() ->
     bars.add(a_print(11_900, "50"))  # too late for its bar
     bars.add(a_print(14_100, "102"))  # nothing traded in 13 000-14 000
     bars.clock(15_500)
-    assert [(b.start_ms, b.close, b.after_gap) for b in sent_bars] == [(11_000, D("100"), False), (12_000, D("101"), True), (14_000, D("102"), False)]
+    assert [(b.start_ms, b.close, b.after_gap) for b in bars_of(sent)] == [(11_000, D("100"), False), (12_000, D("101"), True), (14_000, D("102"), False)]
     assert bars.late == 1
 
 
 def test_when_trades_stop_the_bar_being_built_is_dropped_and_the_next_says_so() -> None:
-    sent_bars: list[Bar] = []
-    bars = PrintBars("NDX-USD-PERP", "1s", 1000, sent_bars.append, grace_ms=500, start_margin_ms=0)
+    sent: list[Event] = []
+    bars = PrintBars("NDX-USD-PERP", "1s", 1000, sent.append, grace_ms=500, start_margin_ms=0)
     bars.start()
     bars.clock(10_500)
     bars.add(a_print(11_200, "100"))
@@ -251,24 +251,26 @@ def test_when_trades_stop_the_bar_being_built_is_dropped_and_the_next_says_so() 
     bars.add(a_print(13_900, "99"))  # in the bar running when they came back
     bars.add(a_print(14_100, "101"))
     bars.clock(15_500)
-    assert [(b.start_ms, b.after_gap) for b in sent_bars] == [(14_000, True)]
+    [missing, bar] = sent
+    assert isinstance(missing, Missing) and (missing.start_ms, missing.end_ms) == (11_000, 14_000)
+    assert isinstance(bar, Bar) and (bar.start_ms, bar.after_gap) == (14_000, True)
 
 
 def test_the_first_bar_after_trades_start_is_clear_of_the_start() -> None:
-    sent_bars: list[Bar] = []
-    bars = PrintBars("NDX-USD-PERP", "1s", 1000, sent_bars.append, grace_ms=500)
+    sent: list[Event] = []
+    bars = PrintBars("NDX-USD-PERP", "1s", 1000, sent.append, grace_ms=500)
     bars.start()
     bars.clock(10_900)  # a bid/ask stamped before Vest had the subscription
     bars.add(a_print(11_300, "100"))  # in bars that may have lost trades: skipped
     bars.add(a_print(12_500, "100"))
     bars.add(a_print(13_100, "101"))
     bars.clock(14_500)
-    assert [(b.start_ms, b.open) for b in sent_bars] == [(13_000, D("101"))]
+    assert [(b.start_ms, b.open) for b in bars_of(sent)] == [(13_000, D("101"))]
 
 
 def test_trades_that_restart_never_build_a_bar_already_sent() -> None:
-    sent_bars: list[Bar] = []
-    bars = PrintBars("NDX-USD-PERP", "1s", 1000, sent_bars.append, grace_ms=500, start_margin_ms=0)
+    sent: list[Event] = []
+    bars = PrintBars("NDX-USD-PERP", "1s", 1000, sent.append, grace_ms=500, start_margin_ms=0)
     bars.start()
     bars.clock(10_000)
     bars.add(a_print(11_100, "100"))
@@ -279,7 +281,7 @@ def test_trades_that_restart_never_build_a_bar_already_sent() -> None:
     bars.add(a_print(11_200, "99"))
     bars.add(a_print(12_200, "101"))
     bars.clock(13_500)
-    assert [(b.start_ms, b.after_gap) for b in sent_bars] == [(11_000, False), (12_000, True)]
+    assert [(b.start_ms, b.after_gap) for b in bars_of(sent)] == [(11_000, False), (12_000, True)]
 
 
 # The stream, through the feed

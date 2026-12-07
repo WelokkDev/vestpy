@@ -71,10 +71,19 @@ with connect(limits, prices="5m", on_event=inbox.put) as trader:
 
 The history is read back from Chrome as the page loads, so nothing extra is asked of Vest.
 Both refresh the tab once to read the market list; `connect` refreshes it once more anyway,
-and `watch` only with `history=True` (`--history` in the terminal). A refresh breaks a trader
-connected to the same tab, so a trader holds its tab for as long as it is connected: `watch`
-and a second `connect` on that tab refuse instead of refreshing it. Get prices beside a
-trader from `connect(prices=...)`. Vest has no history for bars built from trades.
+and `watch` only with `history=True` (`--history` in the terminal). Someone else's refresh
+could land in the middle of a trader's click, so a trader holds its tab for as long as it is
+connected: `watch` and a second `connect` on that tab refuse instead of refreshing it. Get
+prices beside a trader from `connect(prices=...)`. Vest has no history for bars built from trades.
+
+When the page reconnects, what went unheard is filled where Vest keeps it, and told where it
+doesn't. Chart candles missed while the chart's channel was off come as one `Filled`, from
+the chart's next candle download; the candles after them wait for it, so bars stay in order.
+If the page doesn't load the chart's candles again by itself within 5 s, `connect` refreshes
+the tab once, never while an entry is working and only once the account is checked; candles
+still not loaded within a minute are told as `Missing`, and the bars carry on. `watch` never
+refreshes: it tells the hole as `Missing` after 5 s. Trades, and bars built from them, can't
+be had again: they come as `Missing`, naming the span that went unheard.
 
 Health (`HealthChanged`, `trader.health()`) says when prices stop and why: the Trades tab
 closed (vestpy clicks it again, never while an entry is working), the chart on another

@@ -5,8 +5,13 @@
   show that interval. With history, the candles the chart loaded come first, as one `History`.
 - Another interval that divides an hour (1s, 10s, 2m, ...): bars built from trades (source "prints").
 
+What goes unheard while the page reconnects is filled where Vest keeps it, and told where it
+doesn't: chart candles from the chart's next candle download (`Filled`), trades and the bars
+built from them as `Missing`. With `refreshes`, something refreshes the tab when the page
+doesn't load the chart's candles again by itself (`wants_refresh`); see `vestpy.prices.bars`.
+
 Trades come only while the page's Trades tab shows (`needs_trades`). Fed on the feed's thread;
-`reasons()` takes no lock. A message it can't read stops the stream, never the feed.
+`reasons()` and `wants_refresh()` take no lock. A message it can't read stops the stream, never the feed.
 """
 
 from __future__ import annotations
@@ -26,7 +31,7 @@ from vestpy.fields import UnexpectedShape
 from vestpy.markets import Market
 from vestpy.messages import ExactPrint, TopOfBook, parse_exact_prints, parse_kline, parse_kline_rows
 from vestpy.prices.bars import ChartBars, PrintBars
-from vestpy.prices.events import Bar, History, Quote, TapePrint
+from vestpy.prices.events import History, Missing, Quote, TapePrint
 from vestpy.trade.events import Event, Note
 from vestpy.trade.health import Reason
 
@@ -39,6 +44,9 @@ UNIT_MS = {"s": 1000, "m": 60_000, "h": 3_600_000, "d": 86_400_000}
 KLINES_PATH = "/v2/klines"  # the chart's candle download
 CHART_GRACE_S = 15.0  # on load the page subscribes 1m too, and drops it ~10 s later
 REMEMBER_PRINTS = 10_000
+REFRESH_AFTER_S = 5.0  # the page loads the chart's candles again by itself after some reconnects, within a second
+FILL_WAIT_S = 60.0  # how long candles wait behind a hole with someone to refresh the tab
+UNHEARD_TICKS = "trades weren't heard then, and Vest doesn't send them again"
 
 type Kind = Literal["ticks", "chart", "prints"]
 
@@ -108,6 +116,7 @@ class PriceStream:
         *,
         history: bool = True,
         clock: Callable[[], float] = time.monotonic,
+        refreshes: bool = False,
     ) -> None:
         self.setting = chosen
         self._symbol = market.symbol
@@ -125,13 +134,18 @@ class PriceStream:
         self._chart_channel: str | None = None
         self._chart_missing_since: float | None = None  # while the chart's candles aren't coming
         self._other_charts: tuple[str, ...] = ()  # the intervals the chart is sending instead
+        self._chart_on = False
+        self._held_since: float | None = None  # while chart candles wait behind a hole
+        self.refreshes = refreshes  # something refreshes the tab when `wants_refresh` says so
+        self.refreshed_at: float | None = None
+        self._ticks_lost_from: int | None = None  # Vest's time when trades stopped, until they're back
         self.history_done = not history or chosen.kind != "chart"
         if chosen.kind == "chart" and chosen.interval is not None:
-            self._chart = ChartBars(market.symbol, chosen.interval, self._bar)
+            self._chart = ChartBars(market.symbol, chosen.interval, emit)
             self._chart_channel = f"{self._chart_prefix}{chosen.interval}"
             self._chart_missing_since = clock()
         elif chosen.kind == "prints" and chosen.interval is not None and chosen.interval_ms is not None:
-            self._prints = PrintBars(market.symbol, chosen.interval, chosen.interval_ms, self._bar)
+            self._prints = PrintBars(market.symbol, chosen.interval, chosen.interval_ms, emit)
 
     @property
     def needs_trades(self) -> bool:
@@ -140,9 +154,6 @@ class PriceStream:
     def trades_on(self) -> bool:
         """Takes no lock."""
         return self._trades is True
-
-    def _bar(self, bar: Bar) -> None:
-        self._emit(bar)
 
     # From the feed's thread
 
@@ -154,12 +165,19 @@ class PriceStream:
                 self._prints.start()
             elif self._prints is not None and was is True:
                 self._prints.stop()
+            if self.setting.kind == "ticks" and was is True and self._ticks_lost_from is None:
+                self._ticks_lost_from = self._vest_ms
         if self._chart_channel is not None:
             on = channels.on()
             if self._chart_channel in on:
                 self._chart_missing_since = None
-            elif self._chart_missing_since is None:
-                self._chart_missing_since = self._clock()
+                self._chart_on = True
+            else:
+                if self._chart_on and self._chart is not None:
+                    self._chart.went_off()
+                self._chart_on = False
+                if self._chart_missing_since is None:
+                    self._chart_missing_since = self._clock()
             self._other_charts = tuple(sorted(c.removeprefix(self._chart_prefix) for c in on if c.startswith(self._chart_prefix) and c != self._chart_channel))
 
     def book(self, top: TopOfBook) -> None:
@@ -195,6 +213,7 @@ class PriceStream:
                 self._advance(ts)
             if channel == self._chart_channel and self._chart is not None and self.setting.interval_ms is not None:
                 self._chart.update(parse_kline(msg, self.setting.interval_ms))
+                self._note_holding()
         except UnexpectedShape as e:
             self.broken = f"can't read a {channel} message ({e}); the price stream has stopped"
             self._emit(Note(f"prices: {self.broken}"))
@@ -204,6 +223,11 @@ class PriceStream:
             self._vest_ms = vest_ms
             if self._prints is not None:
                 self._prints.clock(vest_ms)
+            lost = self._ticks_lost_from
+            if lost is not None and self._trades is True:
+                self._ticks_lost_from = None
+                if lost < vest_ms:
+                    self._emit(Missing(self._symbol, "ticks", lost, vest_ms, UNHEARD_TICKS))
 
     def _heard_prints(self, prints: list[ExactPrint]) -> None:
         for p in prints:
@@ -214,8 +238,11 @@ class PriceStream:
             elif self._prints is not None:
                 self._prints.add(p)
 
-    def wants_history(self, url: str) -> bool:
-        if self.history_done or self.setting.interval is None:
+    def wants_candles(self, url: str) -> bool:
+        """The chart's candle download for this market and interval, when it would be read: the
+        first, for the History, and any while chart candles may have been missed."""
+        chart = self._chart
+        if chart is None or self.setting.interval is None or (self.history_done and not chart.wants_candles()):
             return False
         parts = urlsplit(url)
         query = parse_qs(parts.query)
@@ -225,21 +252,58 @@ class PriceStream:
             and query.get("interval") == [self.setting.interval]
         )
 
-    def history(self, body: str | None, failed: str | None = None) -> None:
-        """The chart's candle download, or why it couldn't be read. Only the first counts."""
-        if self.history_done or self._chart is None or self.setting.interval_ms is None:
+    def candles(self, body: str | None, failed: str | None = None) -> None:
+        """The chart's candle download, or why it couldn't be read: the first is the History, and
+        any of them fills candles the chart's channel missed (`ChartBars.fill`)."""
+        chart, interval_ms = self._chart, self.setting.interval_ms
+        if chart is None or interval_ms is None:
+            return
+        first = not self.history_done
+        if not first and not chart.wants_candles():
             return
         self.history_done = True
         try:
             if body is None:
                 raise UnexpectedShape(failed or "no body")
-            candles, roll = parse_kline_rows(json.loads(body, parse_float=Decimal), self.setting.interval_ms)
+            candles, roll = parse_kline_rows(json.loads(body, parse_float=Decimal), interval_ms)
         except (UnexpectedShape, ValueError) as e:
-            self._emit(Note(f"prices: no history, couldn't read the chart's candles ({e})"))
+            what = "no history" if first else "missed candles not filled"
+            self._emit(Note(f"prices: {what}, couldn't read the chart's candles ({e})"))
             return
-        self._emit(History(self._symbol, self.setting.interval or "", self._chart.history(candles, roll)))
+        if first:
+            self._emit(History(self._symbol, self.setting.interval or "", chart.history(candles, roll)))
+        chart.fill(candles, roll)
+        self._note_holding()
+
+    def _note_holding(self) -> None:
+        if self._chart is None or not self._chart.holding:
+            self._held_since = None
+        elif self._held_since is None:
+            self._held_since = self._clock()
+
+    def tick(self) -> None:
+        """On the feed's thread, often: candles held too long for a fill go out without it."""
+        since, chart = self._held_since, self._chart
+        if since is None or chart is None or self.broken is not None:
+            return
+        wait_s = FILL_WAIT_S if self.refreshes else REFRESH_AFTER_S
+        if self._clock() - since >= wait_s:
+            chart.give_up(f"the chart's channel was off then, and its candles weren't loaded again within {wait_s:.0f} s")
+            self._note_holding()
 
     # From any thread
+
+    def wants_refresh(self) -> bool:
+        """Chart candles have waited REFRESH_AFTER_S behind a hole the page hasn't filled by itself:
+        a refresh makes the chart load its candles again. Once per hole. Takes no lock."""
+        since, refreshed = self._held_since, self.refreshed_at
+        return (
+            self.refreshes and since is not None and self.broken is None
+            and (refreshed is None or refreshed < since) and self._clock() - since >= REFRESH_AFTER_S
+        )
+
+    def refreshing(self) -> None:
+        self.refreshed_at = self._clock()
 
     def reasons(self) -> list[Reason]:
         """Worst first; empty when the stream can deliver. Takes no lock."""
@@ -250,6 +314,9 @@ class PriceStream:
             found.append(Reason("trades_off", "the page isn't sending trades (its Trades tab isn't showing)"))
         elif self.needs_trades and self._trades is None:
             found.append(Reason("no_trades", "no trades heard yet (is the page's Trades tab showing?)"))
+        if self._held_since is not None:
+            found.append(Reason("filling", f"{self.setting.interval} candles were missed while the chart's channel"
+                                " was off; the ones after wait for the chart to load them again"))
         since, others = self._chart_missing_since, self._other_charts
         if since is not None:
             if others and self._clock() - since >= CHART_GRACE_S:

@@ -130,7 +130,7 @@ class LiveFeed(TabReader):
         self._account = account
         self.prices = prices
         self._channels = Channels()
-        self._downloads = Downloads(lambda url: True if self._wants_history(url) else None, self._history)
+        self._downloads = Downloads(lambda url: True if self._wants_candles(url) else None, self._candles)
         self._reloads = [
             Downloads(lambda url: self._reload_under(url, POSITIONS), self._positions),
             Downloads(lambda url: self._reload_under(url, RESTING), self._resting),
@@ -144,6 +144,7 @@ class LiveFeed(TabReader):
         self._resting_count: int | None = None
         self._differed: Verdict | None = None  # the last check that found differences, to see them twice
         self._pending: Verdict | None = None  # changes to make once the trader confirms the page's account
+        self.resyncs = 0  # times the account was believed again after the page reconnected
         self._book_at: float | None = None  # set with the first bid/ask
         self._book_off = False
         self._changed = threading.Condition()
@@ -222,21 +223,23 @@ class LiveFeed(TabReader):
             for reload in self._reloads:
                 reload.received(message, self.session)
         self._give_up_if_long()
+        self._tell_prices(lambda prices: prices.tick())
 
     def idle(self, session: CdpSession) -> None:
         self._give_up_if_long()
+        self._tell_prices(lambda prices: prices.tick())
 
-    def _wants_history(self, url: str) -> bool:
+    def _wants_candles(self, url: str) -> bool:
         prices = self.prices
         if prices is None or prices.broken is not None:
             return False
         try:
-            return prices.wants_history(url)
+            return prices.wants_candles(url)
         except Exception:
             return False
 
-    def _history(self, body: str | None, failed: str | None, _: bool) -> None:
-        self._tell_prices(lambda prices: prices.history(body, failed))
+    def _candles(self, body: str | None, failed: str | None, _: bool) -> None:
+        self._tell_prices(lambda prices: prices.candles(body, failed))
         with self._changed:  # connect waits for it
             self._changed.notify_all()
 
@@ -264,6 +267,7 @@ class LiveFeed(TabReader):
         down_s = self._clock() - (self._down_at or self._clock())
         self._private, self._private_at = self._back, self._clock()
         self._back = self._down_at = self._differed = self._pending = None
+        self.resyncs += 1
         self._emit(Resynced(verdict.gone, tuple(e.position for e in verdict.found), down_s))
 
     @property

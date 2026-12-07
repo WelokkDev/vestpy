@@ -29,6 +29,7 @@ LEVERAGES = (10, 20, 30, 40, 50)
 NUMBER = re.compile(r"\$?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)")
 TRADES_TAB = "activity-tab-trades"  # beside the chart, next to Book
 QUICK_MS = 300  # all `show_trades` gives the page for a step
+RELOAD_MS = 30_000
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 UNIT_CONTROLS = ("size-unit-select", "size-unit-toggle")  # a list on some markets, a toggle on others
 
@@ -153,6 +154,12 @@ class OrderForm:
         return value
 
     # What the page shows
+
+    def reload(self) -> None:
+        """Refresh the tab, as F5 does, and wait for the account's figures."""
+        with _page_errors("refreshing the tab"):
+            self._page.reload(wait_until="domcontentloaded", timeout=RELOAD_MS)
+        self.wait_loaded()
 
     def wait_loaded(self, timeout_ms: int = 20_000) -> None:
         """Wait until the account's figures are in: until then the page can look flat."""
