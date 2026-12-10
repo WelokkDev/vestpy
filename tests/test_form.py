@@ -660,7 +660,16 @@ def test_count_reads_the_tab_labels(show: Open, n: int) -> None:
     assert (vest.form.count("active-positions"), vest.form.count("open-orders")) == (0, n)
 
 
-@pytest.mark.parametrize("label", ["", "Active Positions 1", "Active Positions (9+)", "Active Positions (1,000)", "Active Positions (…)"])
+@pytest.mark.parametrize(("label", "n"), [("Positions", 0), ("Positions (3)", 3), ("Active Positions (2)", 2)])
+def test_count_reads_the_positions_tab_with_or_without_active(show: Open, label: str, n: int) -> None:
+    vest = show()
+    vest.page.evaluate("t => { positionsTab.textContent = t }", label)
+    assert vest.form.count("active-positions") == n
+
+
+@pytest.mark.parametrize(
+    "label", ["", "Active Positions 1", "Active Positions (9+)", "Active Positions (1,000)", "Active Positions (…)", "Positions 1"]
+)
 def test_count_refuses_a_label_it_cannot_read(show: Open, label: str) -> None:
     vest = show(positions=[A])
     vest.page.evaluate("t => { positionsTab.textContent = t }", label)

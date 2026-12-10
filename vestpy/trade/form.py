@@ -180,7 +180,7 @@ class OrderForm:
     def count(self, tab: str) -> int:
         """How many positions (`active-positions`) or orders (`open-orders`) the page shows."""
         text = self._text(f"account-tab-{tab}")
-        m = re.fullmatch(r"(?:Active Positions|Open Orders)(?: \((\d+)\))?", text)
+        m = re.fullmatch(r"(?:(?:Active )?Positions|Open Orders)(?: \((\d+)\))?", text)
         if m is None:
             raise FormError(f"can't read a count from {text!r}")
         return int(m.group(1) or 0)
@@ -191,6 +191,10 @@ class OrderForm:
 
     def drawdown_left(self) -> Decimal:
         return self._money("Max. Drawdown Left")
+
+    def value(self) -> Decimal:
+        """The account's value, open positions at their unrealized PnL included."""
+        return self._money("Value")
 
     def position_ids(self) -> list[str]:
         shown = self.count("active-positions")

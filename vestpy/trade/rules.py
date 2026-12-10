@@ -27,14 +27,14 @@ class Passed(Refused):
 class Limits:
     """No defaults: every limit is a decision."""
 
-    account: str  # exactly as the page's account menu shows it, e.g. "Account 02 Instant"
+    account: str  # as the page's account button ends, e.g. "Account 02 Instant", or "Account 01" for an evaluation
     max_size: Decimal
     max_loss: Decimal  # dollars lost if the stop fills at its price, fees included
     max_leverage: int
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"Account \d+ \w+", self.account):
-            raise ValueError('account must be the full name on the page, like "Account 02 Instant"')
+        if not re.fullmatch(r"Account \d+( \w+)?", self.account):
+            raise ValueError('account must be the full name on the page, like "Account 02 Instant" or "Account 01"')
 
 
 @dataclass(frozen=True, slots=True)

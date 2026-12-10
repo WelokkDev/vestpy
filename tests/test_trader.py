@@ -357,10 +357,23 @@ def test_cancelling_an_order_from_before_we_attached_halts_if_unconfirmed() -> N
         r.trader.cancel("older")
 
 
-@pytest.mark.parametrize("name", ["", "02", "Instant", "Account 0", "Account 02"])
+@pytest.mark.parametrize("name", ["", "02", "Instant", "Account", "Account 0x", "02 Account 02"])
 def test_the_account_must_be_named_in_full(name: str) -> None:
     with pytest.raises(ValueError, match="full name"):
         Limits(account=name, max_size=D("1"), max_loss=D("1"), max_leverage=10)
+
+
+def test_an_evaluation_account_is_named_without_a_type() -> None:
+    eval_limits = replace(LIMITS, account="Account 01")
+    r = Rig(limits=eval_limits)
+    r.form.shown = "01 Account 01"
+    r.form.on_submit = [PLACED, FILLED]
+    assert r.buy().order is not None
+    r = Rig(limits=eval_limits)
+    r.form.shown = "01 Account 01 Instant"
+    with pytest.raises(Refused, match="Account 01"):
+        r.buy()
+    assert r.submitted() == 0
 
 
 def test_a_resting_limit_without_a_stop_is_cancelled() -> None:
