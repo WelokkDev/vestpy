@@ -4,6 +4,7 @@
     uv run python -m vestpy.prices --bars 5m     # Vest's chart candles: the chart must show 5m
     uv run python -m vestpy.prices --bars 1m --history   # first the 1m candles the chart loads (reloads the tab)
     uv run python -m vestpy.prices --bars 1s     # built from trades
+    uv run python -m vestpy.prices --ticks --chart 1m   # and the chart's 1m candles beside them
     uv run python -m vestpy.prices --ticks --market BTC-PERP   # another market, named as the page shows it
 
 Needs no login, places no orders, writes nothing. It reloads the tab once to read the market
@@ -38,6 +39,10 @@ def main(argv: list[str] | None = None) -> int:
         " built from trades for others that divide an hour, such as 1s or 10s (clicks the Trades tab)",
     )
     parser.add_argument(
+        "--chart", metavar="INTERVAL",
+        help="the chart's own candles too, beside --ticks or bars built from trades (the chart must show it)",
+    )
+    parser.add_argument(
         "--history", action="store_true",
         help="for chart candles: reload the tab once more, to start with the candles the chart loads",
     )
@@ -45,7 +50,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=DEBUG_PORT, help="Vest Chrome's debugging port")
     args = parser.parse_args(argv)
     try:
-        with watch("ticks" if args.ticks else args.bars, history=args.history, market=args.market, port=args.port) as watching:
+        with watch(
+            "ticks" if args.ticks else args.bars, chart=args.chart, history=args.history, market=args.market, port=args.port
+        ) as watching:
             while (why := watching.ended()) is None:
                 time.sleep(0.5)
             log(f"stopped: {why}")

@@ -1025,3 +1025,136 @@ def test_under_watch_the_streams_reasons_are_in_prices_too_and_told_once() -> No
     h = w.health()
     assert (h.state, h.prices_state, h.codes, h.prices_codes) == ("broken", "broken", ("prices_broken",), ("prices_broken",))
     assert str(h).count("can't read") == 1
+
+
+# The chart's candles beside ticks
+
+
+def ticks_and_chart(events: list[Event], now: list[float] | None = None, *, history: bool = True) -> LiveFeed:
+    clock = now or [1000.0]
+    stream = PriceStream(setting("ticks"), NQ, events.append, history=history, clock=lambda: clock[0], chart=setting("1m"))
+    feed = LiveFeed(TAB, NQ, clock=lambda: clock[0], emit=events.append, account=False, prices=stream)
+    feed.session = FakeChrome()
+    return feed
+
+
+def test_the_charts_candles_come_beside_ticks_from_the_same_messages() -> None:
+    events: list[Event] = []
+    feed = ticks_and_chart(events)
+    assert str(feed.prices) == "every bid/ask change and every trade, and 1m bars from Vest's chart"
+    page_loads_candles(feed, KLINES_1M, klines_body(0, 60_000, 120_000))
+    hear(feed, book_msg("27212.5", "27213.5"), PUBLIC)
+    hear(feed, TRADES_MSG, PUBLIC)
+    hear(feed, chart_msg(60_000, 120_000), PUBLIC)
+    hear(feed, chart_msg(120_000, 180_000, "100.5"), PUBLIC)
+    hear(feed, {**chart_msg(120_000, 180_000), "channel": "NDX-USD-PERP@kline_5m"}, PUBLIC)  # not ours
+    [history] = [e for e in events if isinstance(e, History)]
+    assert [b.start_ms for b in history.bars] == [0, 60_000]
+    assert [(b.start_ms, b.close, b.after_gap) for b in bars_of(events)] == [(120_000, D("100.5"), False)]
+    assert [q.mid for q in events if isinstance(q, Quote)] == [D("27213")]
+    assert len([p for p in events if isinstance(p, TapePrint)]) == 2
+
+
+def test_beside_ticks_the_history_is_waited_for_only_when_asked() -> None:
+    events: list[Event] = []
+    feed = ticks_and_chart(events)
+    assert feed.prices is not None and not feed.prices.history_done
+    page_loads_candles(feed, KLINES_1M, klines_body(0, 60_000))
+    assert feed.prices.history_done
+    later = ticks_and_chart(events, history=False)
+    assert later.prices is not None and later.prices.history_done
+    assert PriceStream(setting("ticks"), NQ, events.append).history_done  # no chart, nothing to wait for
+
+
+def test_beside_ticks_each_needs_its_own_channel() -> None:
+    events: list[Event] = []
+    now = [1000.0]
+    feed = ticks_and_chart(events, now)
+    assert [r.code for r in feed.vitals().prices] == ["no_trades", "no_chart"]
+    sent(feed, "SUBSCRIBE", TRADES, "NDX-USD-PERP@kline_1m")
+    assert feed.vitals().prices == ()
+    sent(feed, "UNSUBSCRIBE", "NDX-USD-PERP@kline_1m")
+    sent(feed, "SUBSCRIBE", "NDX-USD-PERP@kline_5m")
+    now[0] += CHART_GRACE_S
+    [reason] = feed.vitals().prices
+    assert (reason.code, reason.words) == ("chart_interval", "the chart shows 5m, not 1m: set it to 1m on the page")
+
+
+@pytest.mark.parametrize(("prices", "chart", "chosen", "extra"), [
+    ("ticks", None, "ticks", None), ("ticks", "1m", "ticks", "1m"), ("1s", "5m", "1s", "5m"), (None, "1m", "1m", None),
+    (None, None, None, None), ("1m", None, "1m", None),
+])
+def test_prices_and_the_chart_beside_them_are_read_together(prices: str | None, chart: str | None, chosen: str | None, extra: str | None) -> None:
+    from vestpy.prices.stream import settings
+
+    got = settings(prices, chart)
+    assert got == (None if chosen is None else setting(chosen), None if extra is None else setting(extra))
+
+
+@pytest.mark.parametrize(("prices", "chart", "why"), [
+    ("ticks", "1s", "chart must be one of the chart's intervals"),
+    ("ticks", "ticks", "chart must be one of the chart's intervals"),
+    ("5m", "1m", "prices is the chart's 5m already"),
+])
+def test_a_chart_that_cannot_be_beside_the_prices_is_refused(prices: str, chart: str, why: str) -> None:
+    from vestpy.prices.stream import settings
+
+    with pytest.raises(ValueError, match=why):
+        settings(prices, chart)
+
+
+def test_a_stream_refuses_a_second_chart() -> None:
+    with pytest.raises(ValueError, match="beside ticks or bars built from trades"):
+        PriceStream(setting("5m"), NQ, lambda _e: None, chart=setting("1m"))
+
+
+def test_connect_and_watch_refuse_a_bad_chart_before_touching_anything(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vestpy.prices import watch
+    from vestpy.trade import connect
+
+    def touched(_port: int) -> NoReturn:
+        raise AssertionError("the page was touched")
+
+    monkeypatch.setattr(importlib.import_module("vestpy.trade.connect"), "list_targets", touched)
+    monkeypatch.setattr(importlib.import_module("vestpy.prices.watch"), "list_targets", touched)
+    with pytest.raises(ValueError, match="chart must be one of"):
+        with connect(LIMITS, prices="ticks", chart="1s", on_event=lambda _event: None):
+            pass
+    with pytest.raises(ValueError, match="chart must be one of"):
+        with watch("ticks", chart="1s", on_event=lambda _event: None):
+            pass
+
+
+def test_a_chart_message_it_cannot_read_stops_the_candles_beside_ticks_and_nothing_else() -> None:
+    events: list[Event] = []
+    feed = ticks_and_chart(events)
+    hear(feed, chart_msg(0, 60_000), PUBLIC)
+    hear(feed, {"channel": "NDX-USD-PERP@kline_1m", "data": {"previous": [1, 2]}, "tsMs": 70_000}, PUBLIC)
+    hear(feed, chart_msg(60_000, 120_000), PUBLIC)  # readable again: the candles stay stopped
+    hear(feed, book_msg("27212.5", "27213.5"), PUBLIC)
+    hear(feed, TRADES_MSG, PUBLIC)
+    stream = feed.prices
+    assert stream is not None and stream.broken is None and stream.chart_broken is not None
+    assert bars_of(events) == []
+    assert [q.mid for q in events if isinstance(q, Quote)] == [D("27213")]
+    assert len([p for p in events if isinstance(p, TapePrint)]) == 2
+    assert [r.code for r in feed.vitals().prices] == ["chart_broken"]  # trades heard: they are on
+    assert any(isinstance(e, Note) and "the chart's candles have stopped" in str(e) for e in events)
+    page_loads_candles(feed, KLINES_1M, klines_body(0, 60_000))
+    assert not [e for e in events if isinstance(e, History)]
+
+
+def test_a_failure_inside_the_chart_beside_ticks_stops_the_candles_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[Event] = []
+    feed = ticks_and_chart(events)
+
+    def fails(*_a: object) -> None:
+        raise ZeroDivisionError("bug")
+
+    monkeypatch.setattr(ChartBars, "update", fails)
+    hear(feed, chart_msg(0, 60_000), PUBLIC)
+    hear(feed, book_msg("27212.5", "27213.5"), PUBLIC)
+    stream = feed.prices
+    assert stream is not None and stream.broken is None
+    assert stream.chart_broken is not None and "ZeroDivisionError: bug" in stream.chart_broken
+    assert [q.mid for q in events if isinstance(q, Quote)] == [D("27213")]

@@ -55,10 +55,11 @@ Code = Literal[
     "filling",  # waiting: chart candles were missed; the ones after wait for the chart to load them again
     "chart_interval",  # broken: the chart shows another interval; set it on the page
     "prices_broken",  # broken: a price message vestpy can't read
+    "chart_broken",  # broken: the chart's candles beside the prices stopped; the prices go on
 ]
 
 BROKEN: frozenset[Code] = frozenset(
-    {"feed_broken", "book_off", "page_stopped", "halted", "left", "chart_interval", "prices_broken"}
+    {"feed_broken", "book_off", "page_stopped", "halted", "left", "chart_interval", "prices_broken", "chart_broken"}
 )
 
 

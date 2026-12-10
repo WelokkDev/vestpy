@@ -10,6 +10,9 @@ Off unless asked for, and nothing is written anywhere.
     with connect(limits, prices="5m", on_event=inbox.put) as trader:
         ...
 
+    with connect(limits, prices="ticks", chart="1m", on_event=inbox.put) as trader:   # both
+        ...
+
 In the terminal: `python -m vestpy.prices --bars 5m`, or `--ticks`. Settings: `vestpy.prices.stream`.
 After the page reconnects, missed chart candles come as `Filled`, and what can't be had as `Missing`.
 """

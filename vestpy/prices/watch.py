@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from vestpy.cdp import DEBUG_PORT, list_targets
 from vestpy.prices.keeper import TradesTab
-from vestpy.prices.stream import PriceStream, setting
+from vestpy.prices.stream import PriceStream, settings
 from vestpy.trade.events import Emitter, Event, Note, print_event
 from vestpy.trade.feed import LiveFeed
 from vestpy.trade.form import OrderForm
@@ -52,12 +52,14 @@ class Watching:
 def watch(
     prices: str,
     *,
+    chart: str | None = None,
     history: bool = False,
     market: str = "NAS100-PERP",
     port: int = DEBUG_PORT,
     on_event: Callable[[Event], None] = print_event,
 ) -> Generator[Watching]:
-    """Watch `prices`: "ticks", or bars such as "1s" or "5m" (see `vestpy.prices.stream`).
+    """Watch `prices`: "ticks", or bars such as "1s" or "5m" (see `vestpy.prices.stream`), and the
+    chart's candles at `chart` beside them.
 
     `market` is named as the page shows it. The tab is refreshed once to read the market from
     Vest's list (`look_up`), and once more with `history`. A refresh could land in the middle of
@@ -66,7 +68,8 @@ def watch(
     filled only if the page loads them again by itself, and told as `Missing` otherwise.
     `on_event` runs on vestpy's threads: keep it quick.
     """
-    chosen = setting(prices)
+    chosen, extra = settings(prices, chart)
+    assert chosen is not None
     emit = Emitter(on_event)
     target = find_tab(list_targets(port), market)
     if (trader := trader_on(port, market)) is not None:
@@ -75,7 +78,7 @@ def watch(
             " get prices from that trader (connect(prices=...)), or stop it first"
         )
     watched = look_up(target, market)
-    stream = PriceStream(chosen, watched, emit, history=history)
+    stream = PriceStream(chosen, watched, emit, history=history, chart=extra)
     page_thread = PageThread() if chosen.needs_trades else None
     reload = not stream.history_done
     feed = LiveFeed(
@@ -95,7 +98,7 @@ def watch(
                 emit(Note(f"prices: can't drive the page ({type(e).__name__}: {e}): keep its Trades tab showing yourself"))
         feed.start()
         # Unlike connect, no waiting for a first price: a quiet market can send none for minutes.
-        emit(Note(f"prices: {chosen}, from {target.url}; nothing written anywhere"))
+        emit(Note(f"prices: {stream}, from {target.url}; nothing written anywhere"))
         if reload:
             emit(Note("prices: reloaded the tab, to read the candles its chart loads"))
         if form is not None and page_thread is not None:

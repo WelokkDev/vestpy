@@ -65,6 +65,7 @@ def connect(
     port: int = DEBUG_PORT,
     on_event: Callable[[Event], None] | None = None,
     prices: str | None = None,
+    chart: str | None = None,
 ) -> Generator[Trader]:
     """Attach to your own logged-in tab on `market`, named as the page shows it, and refresh it
     twice: once to read the market's details from the list the page downloads (`look_up`),
@@ -84,13 +85,16 @@ def connect(
     when the page reconnects without loading the chart's candles again, it refreshes the tab
     once, with the account checked, so the candles missed are filled. Never with an entry
     working, a position or order open, or the trader halted: those candles come as `Missing`.
+    `chart`, a chart interval, adds the chart's candles beside "ticks" or bars built from trades,
+    with their History waited for the same way, but it never refreshes the tab: candles the
+    page doesn't load again by itself come as `Missing`.
     Without `on_event`, ticks aren't printed: printing runs on the thread that keeps the bid/ask.
     """
     # Imported here: vestpy.prices imports vestpy.trade.
     from vestpy.prices.keeper import ChartRefresh, TradesTab
-    from vestpy.prices.stream import PriceStream, setting
+    from vestpy.prices.stream import PriceStream, settings
 
-    chosen = None if prices is None else setting(prices)  # fails before anything is touched
+    chosen, extra = settings(prices, chart)  # fails before anything is touched
     from vestpy.prices.events import print_but_ticks
 
     emit = Emitter(print_but_ticks if on_event is None else on_event)
@@ -98,7 +102,7 @@ def connect(
     with TabHold(port, market):
         traded = look_up(target, market)
         page_thread = PageThread()
-        stream = None if chosen is None else PriceStream(chosen, traded, emit, refreshes=chosen.kind == "chart")
+        stream = None if chosen is None else PriceStream(chosen, traded, emit, refreshes=chosen.kind == "chart", chart=extra)
         feed = LiveFeed(target, traded, emit=emit, on_change=page_thread.wake, prices=stream)
         cleanup = ExitStack()
         awake = KeepAwake(lambda words: emit(Note(words)))
@@ -112,9 +116,9 @@ def connect(
             page_thread.run(form.wait_loaded)
             trader = Trader(form, feed, limits, traded, page_thread=page_thread, live=live, emit=emit)
             if stream is not None:
-                emit(Note(f"prices: {stream.setting}"))
+                emit(Note(f"prices: {stream}"))
             if stream is not None and feed.wait_for(lambda: stream.history_done or None, HISTORY_WAIT_S) is None:
-                interval = stream.setting.interval
+                interval = None if stream.chart is None else stream.chart.interval
                 emit(Note(
                     f"prices: no {interval} history yet: the page loads the chart's own interval (often 1m too),"
                     f" and the chart isn't on {interval}. Set it, and the history follows."
