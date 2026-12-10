@@ -164,6 +164,10 @@ class FakeForm(OrderForm):
         self.fields = blank.expected(entry, unit)
         self.shown = self.account_after_fill or self.shown
 
+    def fill_exit(self, size: D, price: D, unit: str) -> None:
+        self.did.append(f"fill_exit {size} at {price}")
+        self.fields = Fields("limit", size, unit, price, "GTC", True, self.lev, False, None, None, None, None, size * price)
+
     def read(self) -> Fields:
         assert self.fields is not None
         return self.tamper(self.fields)
@@ -237,7 +241,9 @@ class Rig:
                           "params": {"requestId": PRIVATE, "url": "wss://ws.hz.vestmarkets.com/ws/private"}})
         hear(self.feed, book_msg(), "53.1")
         self.form = FakeForm(self.feed)
-        self.trader = Trader(self.form, self.feed, limits, NQ, page_thread=self.page, live=live, wait_s=0.3, emit=emit)
+        self.trader = Trader(
+            self.form, self.feed, limits, NQ, page_thread=self.page, live=live, wait_s=0.3, emit=emit, clock=lambda: self.now
+        )
 
     @property
     def logs(self) -> list[str]:

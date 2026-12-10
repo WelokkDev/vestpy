@@ -311,6 +311,21 @@ class OrderForm:
         if got != got.expected(entry, unit):
             raise FormError(f"the form changed after it was filled: {got}")
 
+    def fill_exit(self, size: Decimal, price: Decimal, unit: str) -> None:
+        """Fill in a reduce-only limit (GTC) with no stop or target of its own: an exit that rests in the book."""
+        self._tab("ordertype-tab-limit")
+        self._choose_unit(unit)
+        self._choose("tif-select", "GTC")
+        self._check("tpsl-toggle", False)
+        self._check("reduce-only-checkbox", True)
+        self._type("price-input", price)
+        self._type("size-input", size)
+        self._page.wait_for_timeout(self._settle_ms)
+        got = self.read()
+        shown = (got.order_type, got.size, got.unit, got.price, got.tif, got.reduce_only, got.exits_on)
+        if shown != ("limit", size, unit, price, "GTC", True, False):
+            raise FormError(f"the exit form shows {got}")
+
     def read(self) -> Fields:
         limit = self._flag("ordertype-tab-limit", "aria-selected")
         if limit == self._flag("ordertype-tab-market", "aria-selected"):

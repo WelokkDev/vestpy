@@ -26,7 +26,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Concatenate, Literal, NoReturn
 
 from vestpy.markets import Market
@@ -105,6 +105,7 @@ class Trader:
         live: bool = False,
         wait_s: float = 5.0,
         emit: Callable[[Event], None] = print_event,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._form = form
         self._feed = feed
@@ -120,6 +121,8 @@ class Trader:
         self._working: Ticket | None = None  # set only on the page's thread; `health` reads it from any
         self._reconnects_seen = 0  # the feed's reconnects the waiting stop entry has been judged against
         self._outcomes: dict[int, Ticket | Exception] = {}
+        self._clock = clock
+        self._fallbacks: dict[int, float] = {}  # a maker entry's number -> when it goes to market
         self._done = threading.Condition()
         self._left = False
         page_thread.idle = self._watch
@@ -307,6 +310,41 @@ class Trader:
         stop is active, and the rest of the order is cancelled.
         """
         return self._arm(Entry(side, size, sl, tp, limit, "GTC", trigger, keep_part=keep_part))
+
+    @_on_page
+    def maker_first(
+        self, side: Side, size: Decimal, *, sl: Decimal, tp: Decimal | None = None, wait_s: float
+    ) -> Ticket:
+        """Rest a post-only limit on our side of the mid; if it hasn't filled after `wait_s`, cancel it and
+        send the whole size at market (FOK). A part fill by then is kept with its stop, and nothing more is
+        sent. If the limit can't rest (the book moved onto it), the market order goes at once. Then see
+        `wait_filled`, which reports the limit's ticket or the market one under the same number."""
+        if wait_s <= 0:
+            raise ValueError("wait_s must be > 0")
+        self._refuse_if_busy()
+        book = self._feed.book
+        if book is None:
+            raise Refused("no bid/ask yet")
+        limit = Entry(side, size, sl, tp, self._passive_price(side, book), "ALO", keep_part=True)
+        try:
+            ticket = self._enter(limit)
+        except (Refused, Rejected) as e:
+            if self.halted is not None:
+                raise
+            self._emit(Note(f"the maker limit didn't rest ({e}); sending it at market"))
+            return self._enter(Entry(side, size, sl, tp, None, "FOK"))
+        if self._working is not None and self._working.number == ticket.number:
+            self._fallbacks[ticket.number] = self._clock() + wait_s
+        return ticket
+
+    def _passive_price(self, side: Side, book: TopOfBook) -> Decimal:
+        """The mid rounded away from the other side, and never onto it, so a post-only order rests."""
+        tick = Decimal(self._market.book_step)
+        bid, ask = Decimal(book.bid), Decimal(book.ask)
+        mid = (bid + ask) / 2
+        if side == "buy":
+            return min((mid / tick).to_integral_value(ROUND_FLOOR) * tick, ask - tick)
+        return max((mid / tick).to_integral_value(ROUND_CEILING) * tick, bid + tick)
 
     def _enter(self, entry: Entry) -> Ticket:
         self._refuse_if_busy()
@@ -613,7 +651,11 @@ class Trader:
             self._halt(f"{problem}, and a limit order is out there; check the page")
         order = self._feed.look(lambda: self._feed.state.orders[order_id])
         if order.resting:
+            due = self._fallbacks.get(ticket.number)
+            if due is not None and self._clock() >= due:
+                self._fall_back(ticket, order)
             return
+        self._fallbacks.pop(ticket.number, None)
         self._working = None
         try:
             self._track(self._confirm_or_undo(ticket, order))
@@ -621,20 +663,100 @@ class Trader:
             self._record_outcome(ticket, e)
             raise
 
+    def _fall_back(self, ticket: Ticket, order: Order) -> None:
+        """A maker entry's time is up: cancel its limit, then send the whole size at market under its number."""
+        self._fallbacks.pop(ticket.number, None)
+
+        def ended() -> Order | None:
+            now = self._feed.state.orders.get(order.order_id)
+            return now if now is not None and now.ended else None
+
+        done = self._press("cancel the unfilled maker limit", lambda: self._form.press_cancel(order.order_id), ended)
+        self._working = None
+        if done is not None and done.executed:
+            self._track(self._confirm_or_undo(ticket, done))
+            return
+        e = ticket.entry
+        self._emit(Note(f"#{ticket.number}'s maker limit didn't fill in time; sending it at market"))
+        try:
+            market = self._fill(Entry(e.side, e.size, e.sl, e.tp, None, "FOK"), ticket.number)
+            self._track(self._send(market))
+        except Refused as refused:
+            self._emit(Disarmed(ticket, f"the market order was refused: {refused}"))
+            self._record_outcome(ticket, refused)
+        except Exception as error:
+            self._record_outcome(ticket, error)
+            raise
+
+    @_on_page
+    def target_limit(self, position_id: str, price: Decimal) -> Order | None:
+        """Rest a reduce-only limit (GTC) at `price` for the whole of an open position: a take-profit that waits
+        in the book. Vest's own stop and target stay as they are. Returns Vest's order, resting or filled; None
+        in a dry run."""
+        self._refuse_if_stopped()
+        self._refuse_if_reconnecting("place a take-profit limit")
+        position = self._feed.look(lambda: self._feed.state.positions.get(position_id))
+        if position is None or not position.open:
+            raise Refused(f"position {position_id} isn't open")
+        tick = Decimal(self._market.book_step)
+        if price <= 0 or price % tick:
+            raise Refused(f"price {price} isn't a positive multiple of {tick}")
+        if (problem := self._feed.problem() or self._wrong_page()) is not None:
+            raise Refused(problem)
+        side: Side = "sell" if position.side == "long" else "buy"
+        size = position.quantity
+        try:
+            self._form.fill_exit(size, price, self._trading.size_unit)
+        except Exception:
+            self._clear_form()
+            raise
+        if not self._live:
+            self._clear_form()
+            self._emit(Note(f"dry run, not sent: reduce-only {side} {size} limit at {price}"))
+            return None
+        known = self._feed.look(lambda: set(self._feed.state.orders))
+        try:
+            self._refuse_if_abandoned()
+            self._form.submit(side)
+        except Refused:
+            self._clear_form()
+            raise
+        except Exception as e:
+            self._halt(f"the click may have gone through ({type(e).__name__}: {e}); check the page")
+        asked = (False, self._market.symbol, side, size, "limit", price)
+
+        def settled() -> Order | None:
+            for o in self._feed.state.orders.values():
+                if o.order_id not in known and (o.opening, o.symbol, o.side, o.quantity, o.order_type, o.price) == asked:
+                    return o if o.accepted or o.ended else None
+            return None
+
+        order = self._feed.wait_for(settled, self._wait_s)
+        if order is None:
+            self._halt(f"no take-profit limit appeared within {self._wait_s:g} s of the click; check the page ({self._page_says()})")
+        if order.never_filled and not order.executed:
+            raise Rejected(f"{order.status} ({self._page_says()})")
+        self._emit(Note(f"take-profit limit {order.order_id}: {side} {size} at {price}, {order.status}"))
+        return order
+
     # Exits
 
     @_on_page
     def cancel(self, order_id: str) -> Order | None:
-        """Cancel a resting order. If any of it filled first, that position is closed too, unless the
-        order is the working entry's and it keeps a part fill: then what filled is kept, with its stop."""
+        """Cancel a resting order. If any of an entry filled first, that position is closed too, unless the
+        order is the working entry's and it keeps a part fill: then what filled is kept, with its stop. What an
+        exit order filled first stays filled, and an exit order that has already ended is left alone."""
 
         def ended() -> Order | None:
             order = self._feed.state.orders.get(order_id)
             return order if order is not None and order.ended else None
 
+        known = self._feed.look(lambda: self._feed.state.orders.get(order_id))
+        if known is not None and known.ended and not known.opening:
+            return known
         order = self._press("cancel the order", lambda: self._form.press_cancel(order_id), ended)
         working = self._working
-        if order is not None and order.executed:
+        if order is not None and order.executed and order.opening:
             if working is not None and working.order is not None and working.order.order_id == order_id:
                 if working.entry.keep_part and self._feed.wait_for(lambda: self._protected(order, working.entry) or None, self._wait_s):
                     self._keep(working, order)

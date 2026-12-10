@@ -1030,3 +1030,138 @@ def test_dropping_a_resting_limit_without_keep_part_still_closes_what_filled() -
     with pytest.raises(Halted, match="filled before the cancel"):
         r.trader.drop(t)
     assert "close p1" in r.form.did
+
+
+def _maker(status: str, event: str, seq: int, **kw: Any) -> dict[str, Any]:
+    return account_msg(seq, [order_msg(status, event, order_type="limit", price="27213", time_in_force="ALO", **kw)])
+
+
+_MAKER_PLACED = _with(_maker("pending", "PLACED", 4), order_intents=[exit_msg("CREATED"), exit_msg("CREATED", "take_profit", "27400")])
+_MARKET_PLACED = _with(PLACED, orders=[order_msg("pending", "PLACED", order_id="o2")])
+_MARKET_FILLED = _with(FILLED, orders=[order_msg("filled", "FILLED", order_id="o2", executed_quantity="0.0001",
+                                                 execution_price="27213.5", fee="0.000069")])
+
+
+def _maker_rig() -> Rig:
+    r = Rig()
+    r.form.on_submit = [_MAKER_PLACED, _maker("accepted", "UPDATED", 6)]
+    return r
+
+
+def test_maker_first_rests_a_post_only_limit_on_our_side_of_the_mid() -> None:
+    r = _maker_rig()
+    t = r.trader.maker_first("buy", D("0.0001"), sl=D("27100"), tp=D("27400"), wait_s=15)
+    assert t.entry.price == D("27213") and t.entry.tif == "ALO" and t.entry.keep_part
+    assert t.order is not None and t.order.resting and r.trader.working is not None
+
+
+def test_a_maker_limit_that_fills_is_the_entry() -> None:
+    r = _maker_rig()
+    t = r.trader.maker_first("buy", D("0.0001"), sl=D("27100"), tp=D("27400"), wait_s=15)
+    r.form.say([_with(_maker("filled", "FILLED", 8, executed_quantity="0.0001", execution_price="27213"),
+                      positions=[position_msg("opened")],
+                      order_intents=[exit_msg("ACTIVATED"), exit_msg("ACTIVATED", "take_profit", "27400")])])
+    got = r.trader.wait_filled(t, 2)
+    assert got is not None and got.order is not None and got.order.fill_price == D("27213")
+    assert r.submitted() == 1
+
+
+def test_a_maker_limit_unfilled_at_the_deadline_is_cancelled_and_sent_at_market() -> None:
+    r = _maker_rig()
+    t = r.trader.maker_first("buy", D("0.0001"), sl=D("27100"), tp=D("27400"), wait_s=15)
+    r.form.on_cancel = [_maker("cancelled", "CANCELLED", 7)]
+    r.form.on_submit = [_MARKET_PLACED, _MARKET_FILLED]
+    r.now += 16
+    hear(r.feed, book_msg(), "53.1")
+    got = r.trader.wait_filled(t, 3)
+    assert got is not None and got.number == t.number and got.order is not None
+    assert (got.order.order_id, got.entry.price, got.entry.tif) == ("o2", None, "FOK")
+    assert "cancel o1" in r.form.did and r.submitted() == 2
+
+
+def test_a_maker_limit_part_filled_keeps_the_part_and_sends_nothing_more() -> None:
+    r = _maker_rig()
+    t = r.trader.maker_first("buy", D("0.0001"), sl=D("27100"), tp=D("27400"), wait_s=15)
+    part = _with(_maker("accepted", "UPDATED", 8, executed_quantity="0.00005", execution_price="27213"),
+                 positions=[position_msg("opened", quantity="0.00005")],
+                 order_intents=[exit_msg("ACTIVATED"), exit_msg("ACTIVATED", "take_profit", "27400")])
+    r.form.on_cancel = [_with(part, orders=[order_msg("cancelled", "CANCELLED", order_type="limit", price="27213",
+                                                      time_in_force="ALO", executed_quantity="0.00005")])]
+    r.form.say([part])
+    got = r.trader.wait_filled(t, 2)
+    assert got is not None and got.order is not None and got.order.executed == D("0.00005")
+    assert r.submitted() == 1 and r.trader.halted is None
+
+
+def test_a_maker_limit_that_cannot_rest_goes_to_market_at_once() -> None:
+    r = Rig()
+    rejected = _with(_maker("rejected", "REJECTED", 4), order_intents=[])
+    replies = [[rejected], [_MARKET_PLACED, _MARKET_FILLED]]
+    real_submit = r.form.submit
+
+    def submit(side: str) -> None:
+        r.form.on_submit = replies.pop(0)
+        real_submit(side)
+
+    r.form.submit = submit  # type: ignore[method-assign]
+    t = r.trader.maker_first("buy", D("0.0001"), sl=D("27100"), tp=D("27400"), wait_s=15)
+    assert t.order is not None and t.order.order_id == "o2" and t.entry.price is None
+    assert any("didn't rest" in line for line in r.logs)
+
+
+def _open_position(r: Rig) -> None:
+    r.form.on_submit = [PLACED, FILLED]
+    r.buy()
+
+
+_TARGET_RESTS = account_msg(10, [order_msg("accepted", "UPDATED", order_id="o3", order_type="limit", side="sell",
+                                           price="27400", time_in_force="GTC",
+                                           position_order_type="POSITION_ORDER_TYPE_REDUCE")])
+
+
+def test_a_target_limit_rests_reduce_only_for_the_whole_position() -> None:
+    r = Rig()
+    _open_position(r)
+    r.form.on_submit = [_TARGET_RESTS]
+    order = r.trader.target_limit("p1", D("27400"))
+    assert order is not None and (order.order_id, order.status, order.opening) == ("o3", "accepted", False)
+    assert "fill_exit 0.0001 at 27400" in r.form.did and r.form.did[-1] == "submit sell"
+
+
+def test_a_target_limit_needs_an_open_position() -> None:
+    r = Rig()
+    with pytest.raises(Refused, match="isn't open"):
+        r.trader.target_limit("p1", D("27400"))
+
+
+def test_a_dry_run_target_limit_sends_nothing() -> None:
+    r = Rig(live=False)
+    hear(r.feed, account_msg(6, [], [position_msg("opened")]))
+    assert r.trader.target_limit("p1", D("27400")) is None
+    assert r.submitted() == 0
+
+
+def test_cancelling_a_part_filled_exit_keeps_what_it_closed() -> None:
+    r = Rig()
+    _open_position(r)
+    r.form.on_submit = [_TARGET_RESTS]
+    r.trader.target_limit("p1", D("27400"))
+    r.form.on_cancel = [account_msg(12, [order_msg("cancelled", "CANCELLED", order_id="o3", order_type="limit", side="sell",
+                                                   price="27400", time_in_force="GTC", executed_quantity="0.00005",
+                                                   position_order_type="POSITION_ORDER_TYPE_REDUCE")])]
+    order = r.trader.cancel("o3")
+    assert order is not None and order.executed == D("0.00005")
+    assert not any(d.startswith("close") for d in r.form.did) and r.trader.halted is None
+
+
+def test_cancelling_an_exit_that_already_ended_presses_nothing() -> None:
+    r = Rig()
+    _open_position(r)
+    r.form.on_submit = [_TARGET_RESTS]
+    r.trader.target_limit("p1", D("27400"))
+    hear(r.feed, account_msg(12, [order_msg("cancelled", "CANCELLED", order_id="o3", order_type="limit", side="sell",
+                                            price="27400", time_in_force="GTC",
+                                            position_order_type="POSITION_ORDER_TYPE_REDUCE")]))
+    assert r.form.until(lambda: r.feed.state.orders["o3"].ended)
+    order = r.trader.cancel("o3")
+    assert order is not None and order.status == "cancelled" and "cancel o3" not in r.form.did
