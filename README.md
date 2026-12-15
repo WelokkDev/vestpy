@@ -1,7 +1,7 @@
 # vestpy
 
-> **Work in progress.** Early and incomplete: commands, file formats and the
-> Python API can change without notice. Don't rely on it for live trading.
+> **Version 0.1.** Commands, file formats and the Python API can still change
+> without notice.
 
 [Vest Markets](https://next.vestmarkets.com) from Python, through a Vest page open in your
 own Chrome: stream or record the prices it receives, and place orders by filling in its form.
@@ -113,6 +113,10 @@ from the mid price, not from trades.
 - Placing orders needs you logged in, so use that window for nothing else and log
   out afterwards. Nothing is sent without `live=True`, every entry carries a stop,
   and anything unexplained halts it. It can still lose money.
+- **Vest changes its page without notice**, and vestpy's tests run against a saved
+  copy of it. When a button or a message is no longer what vestpy expects, it stops
+  instead of guessing: the order isn't sent, and the trader halts. That can happen
+  in the middle of a session, so don't leave it unwatched.
 - Vest has no stop entries, so vestpy holds them and clicks at the trigger. Until
   then nothing is on Vest: if your program or Chrome stops, the entry is missed. If
   the page reconnects meanwhile, the entry waits; once the account is checked, a fresh
