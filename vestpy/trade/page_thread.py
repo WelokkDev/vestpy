@@ -8,10 +8,29 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
+from dataclasses import dataclass
+
+from vestpy.session import now_ms
 
 EVERY_S = 0.05  # how often `idle` runs when nothing wakes the thread
+SLOW_STEP_MS = 250  # an idle step this slow is told to `on_step`; every job is
 
-type _Queued = tuple[str, Callable[[], None], Callable[[BaseException], None]]  # doing, the job, how to fail it unrun
+# doing, the job, how to fail it unrun, when it was queued (ms)
+type _Queued = tuple[str, Callable[[], None], Callable[[BaseException], None], int]
+# doing, when queued (None for an idle step), started, ended: this machine's clock in ms
+type OnStep = Callable[[str, int | None, int, int], None]
+
+
+@dataclass(slots=True)
+class PageStats:
+    """What the thread did since the last `take_stats`."""
+
+    idle_steps: int = 0
+    idle_ms: int = 0
+    idle_max_ms: int = 0
+    jobs: int = 0
+    job_wait_max_ms: int = 0
+    job_run_max_ms: int = 0
 
 
 class PageThread:
@@ -21,9 +40,19 @@ class PageThread:
     However the thread ends, a job still queued fails rather than waits for it forever.
     """
 
-    def __init__(self, *, every_s: float = EVERY_S, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        every_s: float = EVERY_S,
+        clock: Callable[[], float] = time.monotonic,
+        wall_ms: Callable[[], int] = now_ms,
+    ) -> None:
         self.idle: Callable[[], None] = lambda: None
         self.idle_doing = "idle"  # what `busy` calls the idle step
+        self.on_step: OnStep | None = None  # told every job and every slow idle step, on this thread
+        self._wall_ms = wall_ms
+        self._stats = PageStats()
+        self._stats_lock = threading.Lock()
         self._every_s = every_s
         self._clock = clock
         self._jobs: queue.SimpleQueue[_Queued] = queue.SimpleQueue()
@@ -63,7 +92,7 @@ class PageThread:
         with self._lock:
             if not self.running():
                 raise RuntimeError("the page thread isn't running")
-            self._jobs.put((doing, work, done.set_exception))
+            self._jobs.put((doing, work, done.set_exception, self._wall_ms()))
         self._wake.set()
         try:
             return done.result()
@@ -88,6 +117,12 @@ class PageThread:
     def wake(self) -> None:
         self._wake.set()
 
+    def take_stats(self) -> PageStats:
+        """What it did since the last call, from any thread."""
+        with self._stats_lock:
+            stats, self._stats = self._stats, PageStats()
+        return stats
+
     def stop(self, timeout_s: float = 30.0) -> None:
         """Finish the jobs already queued, then end."""
         with self._lock:
@@ -96,12 +131,34 @@ class PageThread:
         if self._thread.is_alive() and not self.on_it():
             self._thread.join(timeout_s)
 
-    def _step(self, doing: str, step: Callable[[], None]) -> None:
+    def _step(self, doing: str, step: Callable[[], None], queued_ms: int | None = None) -> None:
         self._on = (doing, self._clock())
+        started = self._wall_ms()
         try:
             step()
         finally:
             self._on = None
+            self._timed(doing, queued_ms, started, self._wall_ms())
+
+    def _timed(self, doing: str, queued_ms: int | None, started: int, ended: int) -> None:
+        took = ended - started
+        with self._stats_lock:
+            s = self._stats
+            if queued_ms is None:
+                s.idle_steps += 1
+                s.idle_ms += took
+                s.idle_max_ms = max(s.idle_max_ms, took)
+            else:
+                s.jobs += 1
+                s.job_wait_max_ms = max(s.job_wait_max_ms, started - queued_ms)
+                s.job_run_max_ms = max(s.job_run_max_ms, took)
+        on_step = self.on_step
+        if on_step is None or (queued_ms is None and took < SLOW_STEP_MS):
+            return
+        try:
+            on_step(doing, queued_ms, started, ended)
+        except Exception as e:  # telling must never stop the page's thread
+            print(f"vestpy: the page thread's on_step raised {type(e).__name__}: {e}", file=sys.stderr)
 
     def _run(self) -> None:
         try:
@@ -114,7 +171,7 @@ class PageThread:
             self._stopping.set()
         while True:
             try:
-                _doing, _work, refuse = self._jobs.get_nowait()
+                _doing, _work, refuse, _queued = self._jobs.get_nowait()
             except queue.Empty:
                 return
             refuse(RuntimeError("the page thread stopped before running this call"))
@@ -126,10 +183,10 @@ class PageThread:
             stopping = self._stopping.is_set()
             while True:
                 try:
-                    doing, work, _refuse = self._jobs.get_nowait()
+                    doing, work, _refuse, queued = self._jobs.get_nowait()
                 except queue.Empty:
                     break
-                self._step(doing, work)
+                self._step(doing, work, queued)
             if stopping:
                 return
             try:

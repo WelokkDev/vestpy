@@ -7,7 +7,7 @@ from contextlib import ExitStack, contextmanager
 
 from vestpy.awake import KeepAwake
 from vestpy.cdp import DEBUG_PORT, list_targets
-from vestpy.trade.events import Connected, Emitter, Event, Note
+from vestpy.trade.events import Connected, Emitter, Event, Note, PageStep
 from vestpy.trade.feed import LiveFeed
 from vestpy.trade.form import OrderForm
 from vestpy.trade.health_watch import HealthWatch
@@ -66,6 +66,7 @@ def connect(
     on_event: Callable[[Event], None] | None = None,
     prices: str | None = None,
     chart: str | None = None,
+    timing: bool = False,
 ) -> Generator[Trader]:
     """Attach to your own logged-in tab on `market`, named as the page shows it, and refresh it
     twice: once to read the market's details from the list the page downloads (`look_up`),
@@ -89,6 +90,8 @@ def connect(
     with their History waited for the same way, but it never refreshes the tab: candles the
     page doesn't load again by itself come as `Missing`.
     Without `on_event`, ticks aren't printed: printing runs on the thread that keeps the bid/ask.
+    `timing` tells a `CallTimed` for every trader call and a `PageStep` for every job on the
+    page's thread and every slow idle step.
     """
     # Imported here: vestpy.prices imports vestpy.trade.
     from vestpy.prices.keeper import ChartRefresh, TradesTab
@@ -102,6 +105,8 @@ def connect(
     with TabHold(port, market):
         traded = look_up(target, market)
         page_thread = PageThread()
+        if timing:
+            page_thread.on_step = lambda doing, queued, started, ended: emit(PageStep(doing, queued, started, ended))
         stream = None if chosen is None else PriceStream(chosen, traded, emit, refreshes=chosen.kind == "chart", chart=extra)
         feed = LiveFeed(target, traded, emit=emit, on_change=page_thread.wake, prices=stream)
         cleanup = ExitStack()
@@ -114,7 +119,7 @@ def connect(
             if feed.wait_for(lambda: feed.problem() is None or None, READY_S) is None:
                 raise Refused(f"the page isn't ready: {feed.problem()}")
             page_thread.run(form.wait_loaded)
-            trader = Trader(form, feed, limits, traded, page_thread=page_thread, live=live, emit=emit)
+            trader = Trader(form, feed, limits, traded, page_thread=page_thread, live=live, emit=emit, timing=timing)
             if stream is not None:
                 emit(Note(f"prices: {stream}"))
             if stream is not None and feed.wait_for(lambda: stream.history_done or None, HISTORY_WAIT_S) is None:

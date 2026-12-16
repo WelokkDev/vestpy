@@ -64,6 +64,8 @@ if TYPE_CHECKING:
     from vestpy.prices.stream import PriceStream
 
 PRIVATE_PATH = "/ws/private"
+# CDP events that carry both Chrome's monotonic `timestamp` and the wall clock (`wallTime`), in seconds
+CHROME_CLOCK = frozenset({"Network.requestWillBeSent", "Network.webSocketWillSendHandshakeRequest"})
 QUIET_AFTER_S = 45.0  # the page pings the private socket every 30 s
 BOOK_MAX_AGE_S = 2.0
 RECONNECT_S = 300.0  # the page can take about a minute to reconnect once the network is back
@@ -152,6 +154,7 @@ class LiveFeed(TabReader):
         self.state = AccountState()
         self.book: TopOfBook | None = None
         self.broken: str | None = None
+        self._chrome_wall_s: float | None = None  # this machine's wall clock minus Chrome's monotonic one
 
     def vitals(self) -> Vitals:
         """How the feed is doing, read without the lock: each value is one attribute, written whole."""
@@ -205,6 +208,8 @@ class LiveFeed(TabReader):
 
     def received(self, message: dict[str, object]) -> None:
         method, p = message.get("method"), params(message)
+        if method in CHROME_CLOCK:
+            self._chrome_clock(p)
         if method == "Network.webSocketCreated":
             if self._account and str(p.get("url", "")).partition("?")[0].endswith(PRIVATE_PATH):
                 self._private_opened(str(p.get("requestId", "")))
@@ -220,7 +225,7 @@ class LiveFeed(TabReader):
         elif (sent := sent_text(message)) is not None:
             self._channels_changed(self._channels.sent(*sent))
         elif (frame := received_text(message)) is not None:
-            self._frame(*frame)
+            self._frame(*frame, chrome_ms=self._chrome_ms(p))
         else:
             self._downloads.received(message, self.session)
             for reload in self._reloads:
@@ -371,7 +376,19 @@ class LiveFeed(TabReader):
             prices.broken = f"the price stream failed ({type(e).__name__}: {e}) and has stopped"
             self._emit(Note(f"prices: {prices.broken}"))
 
-    def _frame(self, socket: str, payload: str) -> None:
+    def _chrome_clock(self, p: dict[str, object]) -> None:
+        wall, ts = p.get("wallTime"), p.get("timestamp")
+        if _seconds(wall) and _seconds(ts):
+            self._chrome_wall_s = float(cast(float, wall)) - float(cast(float, ts))
+
+    def _chrome_ms(self, p: dict[str, object]) -> int | None:
+        """When Chrome received a frame, on this machine's wall clock: None until Chrome's clock is known."""
+        ts, offset = p.get("timestamp"), self._chrome_wall_s
+        if offset is None or not _seconds(ts):
+            return None
+        return round((float(cast(float, ts)) + offset) * 1000)
+
+    def _frame(self, socket: str, payload: str, *, chrome_ms: int | None = None) -> None:
         if socket == self._private:
             with self._changed:
                 self._private_at = self._clock()
@@ -402,9 +419,13 @@ class LiveFeed(TabReader):
                         self.book, self._book_at = top, self._clock()
                         self._changed.notify_all()
                     self._on_change()
-                    self._tell_prices(lambda prices: prices.book(top))
+                    self._tell_prices(lambda prices: prices.book(top, chrome_ms))
         except UnexpectedShape as e:
             self._break(f"can't read a {channel} message ({e})")
             return
         if isinstance(channel, str) and channel.startswith(self._market_prefix) and channel != self._market.book_channel:
             self._tell_prices(lambda prices: prices.frame(channel, msg))
+
+
+def _seconds(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)

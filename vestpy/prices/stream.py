@@ -232,7 +232,7 @@ class PriceStream:
         if self.setting.kind == "ticks" and self._ticks_lost_from is None:
             self._ticks_lost_from = self._vest_ms
 
-    def book(self, top: TopOfBook) -> None:
+    def book(self, top: TopOfBook, chrome_ms: int | None = None) -> None:
         if self.broken is not None:
             return
         if top.ts_ms is not None:
@@ -243,7 +243,9 @@ class PriceStream:
         if key == self._quote:
             return
         self._quote = key
-        self._emit(Quote(self._symbol, Decimal(top.bid), Decimal(top.bid_qty), Decimal(top.ask), Decimal(top.ask_qty), top.ts_ms))
+        self._emit(Quote(
+            self._symbol, Decimal(top.bid), Decimal(top.bid_qty), Decimal(top.ask), Decimal(top.ask_qty), top.ts_ms, chrome_ms
+        ))
 
     def frame(self, channel: str, msg: Mapping[str, object]) -> None:
         if self.broken is not None:

@@ -227,6 +227,7 @@ class Rig:
         limits: Limits = LIMITS,
         listener: Callable[[Event], None] | None = None,
         prices: str | None = None,
+        timing: bool = False,
     ) -> None:
         RIGS.append(self)
         self.now = 1000.0
@@ -242,7 +243,8 @@ class Rig:
         hear(self.feed, book_msg(), "53.1")
         self.form = FakeForm(self.feed)
         self.trader = Trader(
-            self.form, self.feed, limits, NQ, page_thread=self.page, live=live, wait_s=0.3, emit=emit, clock=lambda: self.now
+            self.form, self.feed, limits, NQ, page_thread=self.page, live=live, wait_s=0.3, emit=emit, clock=lambda: self.now,
+            timing=timing,
         )
 
     @property

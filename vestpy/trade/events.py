@@ -125,6 +125,45 @@ class Note(Event):
 
 
 @dataclass(frozen=True, slots=True)
+class CallTimed(Event):
+    """How long a trader call took, with `connect(timing=True)`. Times are this machine's clock
+    in ms: asked for at `queued_ms` (None for a stop entry firing at its trigger), begun on the
+    page's thread at `started_ms`, returned or raised at `ended_ms`. `steps` are (name, ms)."""
+
+    call: str
+    queued_ms: int | None
+    started_ms: int
+    ended_ms: int
+    steps: tuple[tuple[str, int], ...]
+    outcome: str
+
+    def __str__(self) -> str:
+        waited = "" if self.queued_ms is None else f"waited {(self.started_ms - self.queued_ms) / 1000:.2f} s, "
+        parts: list[str] = []
+        last = self.started_ms
+        for name, at in self.steps:
+            parts.append(f"{name} {at - last}")
+            last = at
+        steps = f" [{', '.join(parts)} ms]" if parts else ""
+        return f"timing: {self.call} {waited}ran {(self.ended_ms - self.started_ms) / 1000:.2f} s, {self.outcome}{steps}"
+
+
+@dataclass(frozen=True, slots=True)
+class PageStep(Event):
+    """A job on the page's thread, or an idle step slower than `SLOW_STEP_MS`, with
+    `connect(timing=True)`. Times as in `CallTimed`; `queued_ms` is None for an idle step."""
+
+    doing: str
+    queued_ms: int | None
+    started_ms: int
+    ended_ms: int
+
+    def __str__(self) -> str:
+        waited = "idle step" if self.queued_ms is None else f"waited {(self.started_ms - self.queued_ms) / 1000:.2f} s"
+        return f"page: {self.doing} ({waited}, ran {(self.ended_ms - self.started_ms) / 1000:.2f} s)"
+
+
+@dataclass(frozen=True, slots=True)
 class HealthChanged(Event):
     """`Trader.health()` changed state, or the reasons for it. A waiting reason is told only once
     it has lasted a few seconds, so this can say less than `Trader.health()` does at the same

@@ -31,9 +31,11 @@ from typing import Concatenate, Literal, NoReturn
 
 from vestpy.markets import Market
 from vestpy.messages import TopOfBook
+from vestpy.session import now_ms
 from vestpy.trade.account import STOP_LOSS, TAKE_PROFIT, Order, Position
 from vestpy.trade.events import (
     Armed,
+    CallTimed,
     Confirmed,
     Disarmed,
     Event,
@@ -86,7 +88,11 @@ def _on_page[**P, R](method: Callable[Concatenate[Trader, P], R]) -> Callable[Co
     @functools.wraps(method)
     def on_page(self: Trader, *args: P.args, **kwargs: P.kwargs) -> R:
         _not_from_listener()
-        return self.page_thread.run(lambda: method(self, *args, **kwargs), doing=method.__name__)
+        queued = now_ms()
+        return self.page_thread.run(
+            lambda: self._timed(method.__name__, queued, lambda: method(self, *args, **kwargs)),  # pyright: ignore[reportPrivateUsage]
+            doing=method.__name__,
+        )
 
     return on_page
 
@@ -106,6 +112,7 @@ class Trader:
         wait_s: float = 5.0,
         emit: Callable[[Event], None] = print_event,
         clock: Callable[[], float] = time.monotonic,
+        timing: bool = False,
     ) -> None:
         self._form = form
         self._feed = feed
@@ -125,6 +132,8 @@ class Trader:
         self._fallbacks: dict[int, float] = {}  # a maker entry's number -> when it goes to market
         self._done = threading.Condition()
         self._left = False
+        self._timing = timing
+        self._steps: list[tuple[str, int]] | None = None  # the timed call's steps, on the page's thread
         page_thread.idle = self._watch
         page_thread.idle_doing = "the working entry"
 
@@ -175,26 +184,57 @@ class Trader:
         except Exception:
             return "page unreadable"
 
+    # Timing
+
+    def _timed[R](self, call: str, queued_ms: int | None, job: Callable[[], R]) -> R:
+        """Run `job`, telling a `CallTimed` with its steps when timing is on. A call made
+        inside one already timed is one of its steps."""
+        if not self._timing or self._steps is not None:
+            return job()
+        self._steps, started, outcome = [], now_ms(), "ok"
+        try:
+            return job()
+        except BaseException as e:
+            outcome = f"{type(e).__name__}: {e}"
+            raise
+        finally:
+            steps, self._steps = tuple(self._steps or ()), None
+            self._emit(CallTimed(call, queued_ms, started, now_ms(), steps, outcome))
+
+    def _mark(self, step: str) -> None:
+        if self._steps is not None:
+            self._steps.append((step, now_ms()))
+
     # Checks
 
     def _wrong_page(self) -> str | None:
-        if self._form.path() not in self._trading.pages:
-            return f"the tab is on {self._form.path()}, not {self._trading.pages[0]}"
-        if not self._form.account().endswith(self._limits.account):
-            return f"the page is on {self._form.account()!r}, not {self._limits.account!r}"
-        if self._form.dialog_open():
+        path = self._form.path()
+        self._mark("page path read")
+        if path not in self._trading.pages:
+            return f"the tab is on {path}, not {self._trading.pages[0]}"
+        account = self._form.account()
+        self._mark("page account read")
+        if not account.endswith(self._limits.account):
+            return f"the page is on {account!r}, not {self._limits.account!r}"
+        dialog = self._form.dialog_open()
+        self._mark("pop-up checked")
+        if dialog:
             return "a pop-up is open on the page"
         return None
 
     def _not_flat(self) -> str | None:
         shown = self._form.count("active-positions"), self._form.count("open-orders")
+        self._mark("page counts read")
         committed = self._form.committed()
+        self._mark("page committed read")
         if shown != (0, 0) or committed != (0, 0):
             return (
                 f"the page shows {shown[0]} positions (${committed[0]}) and {shown[1]} orders (${committed[1]});"
                 " it must show none"
             )
-        if self._feed.look(lambda: bool(self._feed.state.open_positions() or self._feed.state.open_orders())):
+        busy = self._feed.look(lambda: bool(self._feed.state.open_positions() or self._feed.state.open_orders()))
+        self._mark("account feed checked")
+        if busy:
             return "the account feed shows an open position or order"
         return None
 
@@ -203,7 +243,9 @@ class Trader:
             raise Refused(problem)
 
     def _check_ready(self) -> None:
-        problem = self._feed.problem() or self._wrong_page()
+        problem = self._feed.problem()
+        self._mark("feed checked")
+        problem = problem or self._wrong_page()
         if problem is not None:
             raise Refused(problem)
         self._check_flat()
@@ -220,7 +262,9 @@ class Trader:
         if reached_ok and entry.trigger is not None and reached(entry, book):
             entry = entry.triggered()
         loss = worst_loss(entry, self._market, self._limits, book)
+        self._mark("price and rules checked")
         left = self._form.drawdown_left()
+        self._mark("drawdown read")
         if loss >= left:
             raise Refused(f"the stop would lose ${loss:.2f}, and the account closes after ${left}")
         return loss
@@ -374,8 +418,10 @@ class Trader:
         """
         try:
             self._form.fill(entry, self._trading.size_unit)
+            self._mark("form filled")
             ticket = Ticket(entry, self._check_entry(entry, reached_ok=True), number)
             self._check_form(entry)
+            self._mark("form checked")
         except Exception:
             self._clear_form()
             raise
@@ -399,11 +445,15 @@ class Trader:
             raise
         except Exception as e:
             self._halt(f"the click may have gone through ({type(e).__name__}: {e}); check the page")
+        self._mark("clicked")
         self._emit(sent)
         order = self._feed.wait_for(lambda: self._placed(ticket.entry, known), self._wait_s)
         if order is None:
             self._halt(f"no such order appeared within {self._wait_s:g} s of the click; check the page ({self._page_says()})")
-        return self._confirm_or_undo(ticket, order)
+        self._mark("order seen")
+        confirmed = self._confirm_or_undo(ticket, order)
+        self._mark("confirmed")
+        return confirmed
 
     def _placed(self, entry: Entry, known: set[str]) -> Order | None:
         """The entry's own order: one Vest hadn't reported before the click. An earlier order
@@ -603,11 +653,16 @@ class Trader:
         if not reached(armed.entry, book):
             return
         self._working = None
+        self._timed(f"trigger #{armed.number}", None, lambda: self._fire(armed, book))
+
+    def _fire(self, armed: Ticket, book: TopOfBook) -> None:
+        """Send a stop entry whose trigger `book` has reached."""
         self._emit(Triggered(armed, str(watched(armed.entry, book))))
         entry = armed.entry.triggered()
         try:
             ticket = replace(armed, worst_loss=self._check_entry(entry))
             self._check_form(entry)
+            self._mark("form checked")
         except Exception as e:  # nothing was sent
             self._disarm(armed, f"refused at the trigger: {e}")
             return

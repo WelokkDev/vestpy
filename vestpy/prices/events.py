@@ -28,6 +28,7 @@ class Quote(Event):
     ask: Decimal
     ask_qty: Decimal
     ts_ms: int | None  # Vest's stamp, when it gave one
+    chrome_ms: int | None = None  # when Chrome received it, on this machine's clock, once Chrome's clock is known
 
     @property
     def mid(self) -> Decimal:
