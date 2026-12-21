@@ -46,12 +46,36 @@ Vest's page sends prints only while its **Trades** tab is open, so leave it open
 Name the market as the page shows it: `market="NAS100-PERP"` (the default) or `"BTC-PERP"`,
 with its tab open at `/trade/<name>`. vestpy reads the rest (Vest's symbol, the price tick,
 the size step, the fee) from the market list the page downloads when the tab is refreshed,
-read back from Chrome, so nothing about a market is typed into vestpy and nothing extra is
-asked of Vest. It refuses if no tab is on that market or Vest lists no such market.
+read back from Chrome, so nothing about a market is typed into vestpy, and it makes no extra
+requests to Vest. It refuses if no tab is on that market or Vest lists no such market.
+
+### Orders
+
+Log in to Vest in that window, then name the account and what an order may risk:
+
+```python
+from decimal import Decimal as D
+
+from vestpy.trade import Limits, connect
+
+limits = Limits(account="Account 02 Instant", max_size=D("0.0001"), max_loss=D("0.10"), max_leverage=10)
+with connect(limits) as trader:  # a dry run; live=True really sends
+    print(trader.health())  # ready, waiting or broken, and why
+    print(trader.market("buy", D("0.0001"), sl=D("27000"), tp=D("27400")))
+```
+
+Without `live=True` vestpy fills the form, checks it against what you asked and against your
+limits, then clears it: nothing is sent. Live, `market()` returns once Vest has confirmed the
+fill and holds its stop. The levels above are placeholders: put the stop and the target either
+side of the current price, on the market's tick, or vestpy refuses the order and says why.
+
+`limit()`, `stop()` and `stop_limit()` take the same stop and target. One entry works at a
+time, and only from flat. The `uv sync` above installs Playwright, which drives the page; a
+plain install needs the `trade` extra. For a bot, see [`examples/`](examples/README.md).
 
 ### Live prices
 
-Off unless asked for, and written nowhere. One setting picks what comes, as events:
+Off by default, and nothing is saved. One setting picks what comes, as events:
 
 | Setting | Events | Needs on the page |
 |---|---|---|
@@ -69,22 +93,22 @@ with connect(limits, prices="5m", on_event=inbox.put) as trader:
     ...
 ```
 
-The history is read back from Chrome as the page loads, so nothing extra is asked of Vest.
+The history is read back from Chrome as the page loads, so vestpy makes no extra requests to Vest.
 Both refresh the tab once to read the market list; `connect` refreshes it once more anyway,
 and `watch` only with `history=True` (`--history` in the terminal). Someone else's refresh
 could land in the middle of a trader's click, so a trader holds its tab for as long as it is
 connected: `watch` and a second `connect` on that tab refuse instead of refreshing it. Get
 prices beside a trader from `connect(prices=...)`. Vest has no history for bars built from trades.
 
-When the page reconnects, what went unheard is filled where Vest keeps it, and told where it
-doesn't. Chart candles missed while the chart's channel was off come as one `Filled`, from
+When the page reconnects, what went unheard is filled where Vest keeps it, and reported where
+it doesn't. Chart candles missed while the chart's channel was off come as one `Filled`, from
 the chart's next candle download; the candles after them wait for it, so bars stay in order.
 If the page doesn't load the chart's candles again by itself within 5 s, `connect` refreshes
 the tab once, only once the account is checked; candles still not loaded within a minute are
-told as `Missing`, and the bars carry on. It never refreshes with an entry working, a position
-or order open, or the trader halted, and `watch` never refreshes: then the hole is told as
-`Missing` after 5 s. Trades, and bars built from them, can't
-be had again: they come as `Missing`, naming the span that went unheard.
+reported as `Missing`, and the bars carry on. It never refreshes with an entry working, a
+position or order open, or the trader halted, and `watch` never refreshes: then the hole is
+reported as `Missing` after 5 s. Trades, and bars built from them, can't be had again: they
+come as `Missing`, naming the span that went unheard.
 
 Health (`HealthChanged`, `trader.health()`) says when prices stop and why: the Trades tab
 closed (vestpy clicks it again, never while an entry is working), the chart on another
@@ -101,6 +125,17 @@ from the mid price, not from trades.
 | `vestpy/record/` | Record prices to raw drop files, and read them back |
 | `vestpy/trade/` | Rules, the order form, the account feed and the trader |
 | `vestpy/` | What both use: Chrome, message formats, markets, paths |
+| [`examples/`](examples/README.md) | A bracket-order broker over the trader, and a bot to run on it |
+
+## Before trading live
+
+Test your strategy on a small account first. vestpy works through a browser page, so its
+speed depends on your machine, and that affects your fills.
+
+On a MacBook Pro (M5 Pro), prices arrived a median of 13 to 26 ms after Vest stamped them,
+and an order took about 2 s from decision to confirmed fill. Latency varies from machine to
+machine, so measure it on yours: `connect(timing=True)` reports how long each trader call
+takes.
 
 ## Safety
 

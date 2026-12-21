@@ -1002,7 +1002,7 @@ def test_a_listener_is_used_even_when_it_is_falsy(monkeypatch: pytest.MonkeyPatc
 
 def _watching(prices: str, events: list[Event]) -> Watching:
     stream = PriceStream(setting(prices), NQ, events.append)
-    return Watching(stream, LiveFeed(TAB, NQ, account=False, prices=stream), None)
+    return Watching(stream, LiveFeed(TAB, NQ, account=False, prices=stream), None, NQ)
 
 
 def test_watch_asks_for_no_history_unless_told() -> None:

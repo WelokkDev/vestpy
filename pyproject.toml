@@ -34,15 +34,17 @@ packages = ["vestpy"]
 
 [tool.hatch.build.targets.sdist]
 # A list of what ships, so a local file can never end up in a release.
-include = ["/vestpy", "/tests", "/vestpy.example.toml"]
+include = ["/vestpy", "/tests", "/examples", "/vestpy.example.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["examples"]
 addopts = "-m 'not browser'"
 markers = ["browser: drives a local copy of the order form in a throwaway Chrome (about a minute)"]
 
 [tool.pyright]
-include = ["vestpy", "tests"]
+include = ["vestpy", "tests", "examples"]
+extraPaths = ["examples"]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
 venvPath = "."

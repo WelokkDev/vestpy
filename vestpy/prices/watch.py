@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
 from vestpy.cdp import DEBUG_PORT, list_targets
+from vestpy.markets import Market
 from vestpy.prices.keeper import TradesTab
 from vestpy.prices.stream import PriceStream, settings
 from vestpy.trade.events import Emitter, Event, Note, print_event
@@ -27,6 +28,7 @@ class Watching:
     stream: PriceStream
     feed: LiveFeed
     page_thread: PageThread | None  # None unless it clicks the Trades tab
+    market: Market  # as Vest's list gave it
 
     def health(self) -> Health:
         """The stream's reasons count in `state` here, and are in `prices` too. Takes no lock."""
@@ -105,7 +107,7 @@ def watch(
             keeper = TradesTab(stream, form.show_trades, emit, may_click=lambda: not feed.book_off)
             page_thread.run(keeper.keep, doing="showing the Trades tab")
             page_thread.idle, page_thread.idle_doing = keeper.keep, "the Trades tab"
-        watching = Watching(stream, feed, page_thread)
+        watching = Watching(stream, feed, page_thread, watched)
         health = HealthWatch(watching.health, emit)
         health.start()
         try:
