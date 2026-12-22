@@ -84,10 +84,17 @@ def _not_from_listener() -> None:
         raise RuntimeError("don't call the trader from an event listener: queue the event and act on it from your own thread")
 
 
+# Work no page is needed for: everything else is refused once the tab is lost, before it can queue
+# behind a page call that may never return.
+_WITHOUT_THE_TAB = frozenset({"leave", "drop"})
+
+
 def _on_page[**P, R](method: Callable[Concatenate[Trader, P], R]) -> Callable[Concatenate[Trader, P], R]:
     @functools.wraps(method)
     def on_page(self: Trader, *args: P.args, **kwargs: P.kwargs) -> R:
         _not_from_listener()
+        if method.__name__ not in _WITHOUT_THE_TAB:
+            self._refuse_if_tab_lost(method.__name__)  # pyright: ignore[reportPrivateUsage]
         queued = now_ms()
         return self.page_thread.run(
             lambda: self._timed(method.__name__, queued, lambda: method(self, *args, **kwargs)),  # pyright: ignore[reportPrivateUsage]
@@ -429,6 +436,8 @@ class Trader:
 
     def _clear_form(self) -> None:
         """Empty the size box, so a filled form isn't left one click from an order."""
+        if self._feed.tab_lost:
+            return
         try:
             self._form.clear()
         except Exception as e:
@@ -806,6 +815,7 @@ class Trader:
             order = self._feed.state.orders.get(order_id)
             return order if order is not None and order.ended else None
 
+        self._refuse_if_tab_lost("cancel the order")
         known = self._feed.look(lambda: self._feed.state.orders.get(order_id))
         if known is not None and known.ended and not known.opening:
             return known
@@ -834,6 +844,7 @@ class Trader:
     @_on_page
     def close(self, position_id: str) -> Position | None:
         """Close a position at market. Works when halted, and checks no stop is left behind."""
+        self._refuse_if_tab_lost("close the position")
         state = self._feed.state
 
         def closed() -> Position | None:
@@ -857,6 +868,7 @@ class Trader:
         if not self._live:
             self._emit(Note(f"dry run, didn't {doing}"))
             return None
+        self._refuse_if_tab_lost(doing)
         self._refuse_if_reconnecting(doing)
         try:
             problem = self._wrong_page()
@@ -870,6 +882,11 @@ class Trader:
         if result is None:
             self._halt(f"tried to {doing}, but it wasn't confirmed; check the page ({self._page_says()})")
         return result
+
+    def _refuse_if_tab_lost(self, doing: str) -> None:
+        """A page object whose tab is gone can't be trusted to fail fast."""
+        if self._feed.tab_lost:
+            raise Refused(f"the tab is gone, so nothing was done; {doing} on the Vest page by hand")
 
     def _refuse_if_reconnecting(self, doing: str) -> None:
         """Nothing done while the page reconnects could be confirmed."""
@@ -902,6 +919,7 @@ class Trader:
     @_on_page
     def flatten(self) -> None:
         """Drop a waiting stop entry, cancel every order we know of, close every position the page shows, then check."""
+        self._refuse_if_tab_lost("flatten")
         self._refuse_if_reconnecting("flatten")
         if self._working is not None and self._working.order is None:
             self._disarm(self._working, "flattening")

@@ -32,6 +32,9 @@ from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
 from vestpy.cdp import (
+    DETACHED,
+    LEFT_VEST,
+    STOPPED,
     CdpSession,
     TabReader,
     Target,
@@ -40,6 +43,7 @@ from vestpy.cdp import (
     params,
     received_text,
     sent_text,
+    still_listed,
 )
 from vestpy.channels import Channels
 from vestpy.downloads import Downloads
@@ -155,6 +159,7 @@ class LiveFeed(TabReader):
         self.book: TopOfBook | None = None
         self.broken: str | None = None
         self._chrome_wall_s: float | None = None  # this machine's wall clock minus Chrome's monotonic one
+        self.tab_lost = False  # the tab is gone (see `ended`): nothing may touch the page again
 
     def vitals(self) -> Vitals:
         """How the feed is doing, read without the lock: each value is one attribute, written whole."""
@@ -198,6 +203,9 @@ class LiveFeed(TabReader):
             return find()
 
     def ended(self, why: str) -> None:
+        """Only a tab that detached, crashed or is no longer listed is lost: when just this reader's
+        own connection drops, the page may still take clicks."""
+        self.tab_lost = why in DETACHED or (why not in (STOPPED, LEFT_VEST) and not still_listed(self.target))
         self._break(f"lost the tab ({why})")
 
     def _break(self, why: str) -> None:

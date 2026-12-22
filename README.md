@@ -3,8 +3,11 @@
 > **Version 0.1.** Commands, file formats and the Python API can still change
 > without notice.
 
-[Vest Markets](https://next.vestmarkets.com) from Python, through a Vest page open in your
-own Chrome: stream or record the prices it receives, and place orders by filling in its form.
+Vest's prop accounts ([Vest Capital](https://docs.vestmarkets.com/vest-capital/overview)) have
+no API, in the evaluation or once funded. vestpy lets a Python program trade on one through a
+[Vest Markets](https://next.vestmarkets.com) page open in your own Chrome: it streams or
+records the prices the page receives, and places orders by filling in the page's order form.
+
 
 Unofficial, and not affiliated with Vest. Check Vest's terms before using it.
 

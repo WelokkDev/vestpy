@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 
@@ -22,6 +23,26 @@ __all__ = ["connect", "find_tab", "look_up"]
 READY_S = 30.0
 HISTORY_WAIT_S = 10.0
 RESYNC_WAIT_S = 30.0
+TEARDOWN_S = 10.0  # each step of leaving; a stuck page call must not keep the process alive
+
+
+def bounded(step: Callable[[], object], seconds: float) -> str | None:
+    """Run `step` on a thread of its own: why it failed, or that it was still running after
+    `seconds` (it is left behind, a daemon), or None."""
+    failed: list[str] = []
+
+    def run() -> None:
+        try:
+            step()
+        except Exception as e:
+            failed.append(f"{type(e).__name__}: {e}")
+
+    thread = threading.Thread(target=run, name="vestpy-teardown", daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        return f"still busy after {seconds:g} s"
+    return failed[0] if failed else None
 
 
 def _then(first: Callable[[], None], second: Callable[[], None]) -> Callable[[], None]:
@@ -147,17 +168,16 @@ def connect(
                 yield trader
             finally:
                 watch.stop()  # leaving on purpose isn't news
-                try:
-                    trader.leave()
-                except Exception as e:  # don't hide why the caller is leaving
-                    emit(Note(f"leaving didn't work ({type(e).__name__}: {e}); check the form on the page"))
+                if (problem := bounded(trader.leave, TEARDOWN_S)) is not None:
+                    emit(Note(f"leaving didn't work ({problem}); check the form on the page"))
         finally:
             page_thread.idle = lambda: None
             try:
-                page_thread.run(cleanup.close)
+                if (problem := bounded(lambda: page_thread.run(cleanup.close), TEARDOWN_S)) is not None:
+                    emit(Note(f"couldn't close the link to the page ({problem}); leaving it"))
             finally:
                 try:
-                    page_thread.stop()
+                    page_thread.stop(TEARDOWN_S)
                     feed.stop()
                     if feed.ident is not None:
                         feed.join(5)

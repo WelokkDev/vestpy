@@ -11,12 +11,14 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, cast
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 DEBUG_HOST = "127.0.0.1"
 DEBUG_PORT = 9222
 ORIGIN = "https://next.vestmarkets.com"
 DETACHED = ("Inspector.detached", "Inspector.targetCrashed")
+STOPPED = "stopped"
+LEFT_VEST = "the tab left Vest"
 
 
 def on_vest(url: str) -> bool:
@@ -35,6 +37,15 @@ class CdpSession(Protocol):
     def send(self, method: str, params: dict[str, object] | None = None) -> int: ...
     def recv(self) -> dict[str, object] | None: ...
     def close(self) -> None: ...
+
+
+def still_listed(target: Target) -> bool:
+    """Whether Chrome still lists the tab. False when Chrome can't be asked."""
+    try:
+        port = urlsplit(target.ws_url).port or DEBUG_PORT
+        return any(t.id == target.id for t in list_targets(port))
+    except Exception:
+        return False
 
 
 def list_targets(port: int = DEBUG_PORT) -> list[Target]:
@@ -156,7 +167,7 @@ class TabReader(threading.Thread):
     def ended(self, why: str) -> None: ...
 
     def run(self) -> None:
-        why = "stopped"
+        why = STOPPED
         try:
             session = self._connect(self.target.ws_url)
         except Exception as e:
@@ -175,7 +186,7 @@ class TabReader(threading.Thread):
                     why = str(message.get("method"))
                     break
                 elif left_vest(message):
-                    why = "the tab left Vest"  # never where to: that is none of our business
+                    why = LEFT_VEST
                     break
                 else:
                     self.received(message)
