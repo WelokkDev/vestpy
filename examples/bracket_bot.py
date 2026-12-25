@@ -166,8 +166,9 @@ def run(bot: BreakoutBot, inbox: queue.Queue[Event], ended: Callable[[], str | N
 
 
 def _broken(trader: Trader) -> str | None:
-    health = trader.health()
-    return health.why if health.state == "broken" else None
+    """Why the trader can't go on, or None. A lost tab isn't the end: it carries on once the tab is back."""
+    final = [r.words for r in trader.health().reasons if r.state == "broken" and r.code != "tab_gone"]
+    return "; ".join(final) or None
 
 
 def main(argv: list[str] | None = None) -> int:

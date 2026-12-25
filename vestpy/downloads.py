@@ -43,6 +43,12 @@ class Downloads[T]:
             if isinstance(command, int) and command in self._asked:
                 self._answered(message, self._asked.pop(command))
 
+    def forget(self) -> None:
+        """The session is gone: its downloads won't be answered, and the next one numbers its
+        commands from 1 again."""
+        self._loading.clear()
+        self._asked.clear()
+
     def _answered(self, message: dict[str, object], tag: T) -> None:
         result, error = child(message, "result"), child(message, "error")
         body = result.get("body")

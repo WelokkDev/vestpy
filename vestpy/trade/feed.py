@@ -5,9 +5,15 @@ we see the private socket open, so we can tell later if it goes. When the page l
 the feed waits while the page reconnects (`reconnecting`), then checks the account against
 what Vest lists once the page reloads it (`vestpy.trade.resync`). Messages sent meanwhile
 are lost, and Vest doesn't send them again. Anything that can't be trusted afterwards (no
-socket back within RECONNECT_S, an account that doesn't match, the tab gone, a message that
-doesn't parse) sets `broken`, and it stays set. With `account=False` it watches prices only,
-and refreshes only with `reload`.
+socket back within RECONNECT_S, an account that doesn't match, a message that doesn't parse)
+sets `broken`, and it stays set.
+
+With `reattach`, losing the tab (closed, crashed, off Vest, or this link to Chrome dropped)
+isn't the end: the feed keeps what it knew and waits, for as long as it takes, for `attach` to
+hand it the market's tab again (`vestpy.trade.tab_finder`). It refreshes that tab and checks the
+account as after any reconnect. Without `reattach` a lost tab breaks it.
+
+With `account=False` it watches prices only, and refreshes only with `reload`.
 
 Each change Vest reports goes to `emit` as an event, on this feed's thread, before
 anyone can read the change, so nothing acts on it before the listener hears it.
@@ -24,10 +30,12 @@ can answer from any thread, even while the feed holds the lock to hand out an ev
 from __future__ import annotations
 
 import json
+import math
+import queue
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
@@ -73,7 +81,17 @@ CHROME_CLOCK = frozenset({"Network.requestWillBeSent", "Network.webSocketWillSen
 QUIET_AFTER_S = 45.0  # the page pings the private socket every 30 s
 BOOK_MAX_AGE_S = 2.0
 RECONNECT_S = 300.0  # the page can take about a minute to reconnect once the network is back
-ACCOUNT: frozenset[Code] = frozenset({"feed_broken", "no_account", "account_quiet", "reconnecting"})
+TAB_BACK_S = 60.0  # a tab gone for longer needs a person, though it is still looked for
+ACCOUNT: frozenset[Code] = frozenset(
+    {"tab_lost", "tab_gone", "feed_broken", "no_account", "account_quiet", "reconnecting"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class LostTab:
+    at: float  # the feed's clock
+    why: str
+    trouble: str | None = None  # why it can't be attached to again yet
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,12 +106,21 @@ class Vitals:
     down_s: float | None = None  # since the page lost its account socket; None while it has one
     checking: bool = False  # the page has a socket back, and the account is being checked
     prices: tuple[Reason, ...] = ()  # the price stream's; never in `reasons()`
+    lost_s: float | None = None  # since the tab was lost; None while there is one
+    lost_why: str = ""
 
     def reasons(self) -> list[Reason]:
         """Why the feed can't be trusted right now, worst first; empty when it can."""
         found: list[Reason] = []
         if self.broken is not None:
             found.append(Reason("feed_broken", self.broken))
+        if self.lost_s is not None:  # the rest follows from it
+            gone = f"the tab has been gone for {self.lost_s:.0f} s ({self.lost_why})"
+            found.append(
+                Reason("tab_lost", f"{gone}; looking for it") if self.lost_s <= TAB_BACK_S
+                else Reason("tab_gone", f"{gone}; vestpy carries on once the market's trade page is open and logged in")
+            )
+            return found
         if self.book_off:
             found.append(Reason("book_off", "the page stopped sending the bid/ask, as it does when it leaves the trade page"))
         if self.account and self.down_s is not None:
@@ -126,6 +153,7 @@ class LiveFeed(TabReader):
         account: bool = True,
         prices: PriceStream | None = None,
         reload: bool | None = None,
+        reattach: bool = False,
     ) -> None:
         super().__init__(target, connect)
         if not (account if reload is None else reload):
@@ -159,11 +187,18 @@ class LiveFeed(TabReader):
         self.book: TopOfBook | None = None
         self.broken: str | None = None
         self._chrome_wall_s: float | None = None  # this machine's wall clock minus Chrome's monotonic one
-        self.tab_lost = False  # the tab is gone (see `ended`): nothing may touch the page again
+        self.tab_lost = False  # the tab is gone (see `ended`): nothing may touch the page until there is one again
+        self._reattach = reattach
+        self._lost: LostTab | None = None  # with `reattach`, while there is no tab
+        self._tabs: queue.SimpleQueue[Target] = queue.SimpleQueue()  # the tab to attach to next
+        self._offered = False  # one is on its way
+        self._attached_at = -math.inf  # when it last attached to a tab again
+        self._new_tab = False  # attached again, and the account not confirmed on that page yet
 
     def vitals(self) -> Vitals:
         """How the feed is doing, read without the lock: each value is one attribute, written whole."""
         broken, book_at, account_at, down_at = self.broken, self._book_at, self._private_at, self._down_at
+        lost = self._lost
         now = self._clock()
         return Vitals(
             broken=broken,
@@ -174,6 +209,8 @@ class LiveFeed(TabReader):
             down_s=None if down_at is None else now - down_at,
             checking=self._back is not None,
             prices=() if self.prices is None else tuple(self.prices.reasons()),
+            lost_s=None if lost is None else now - lost.at,
+            lost_why="" if lost is None else lost.why if lost.trouble is None else f"{lost.why}; {lost.trouble}",
         )
 
     @property
@@ -197,14 +234,81 @@ class LiveFeed(TabReader):
             return at()
 
     def wait_for[T](self, find: Callable[[], T | None], timeout_s: float) -> T | None:
-        """What `find` returns once it isn't None, or None at the timeout or if the feed breaks."""
+        """What `find` returns once it isn't None, or None at the timeout, or if the feed breaks or
+        loses its tab."""
         with self._changed:
-            self._changed.wait_for(lambda: self.broken is not None or find() is not None, timeout_s)
+            self._changed.wait_for(lambda: self.broken is not None or self.tab_lost or find() is not None, timeout_s)
             return find()
 
+    def run(self) -> None:
+        super().run()
+        while self._lost is not None and (target := self._next_tab()) is not None:
+            self.target = target
+            super().run()
+
+    def _next_tab(self) -> Target | None:
+        while not self._stopping.is_set():
+            try:
+                return self._tabs.get(timeout=0.5)
+            except queue.Empty:
+                pass
+        return None
+
+    @property
+    def wants_tab(self) -> bool:
+        """The tab is lost, and `attach` would be heard. Takes no lock."""
+        return self._lost is not None and not self._offered and self.broken is None
+
+    @property
+    def new_tab(self) -> bool:
+        """It attached to a tab again, and the trader hasn't confirmed the account it shows. Takes no lock."""
+        return self._new_tab
+
+    def attach(self, target: Target) -> None:
+        """Carry on with this tab in place of the lost one."""
+        self._offered = True
+        self._tabs.put(target)
+
+    def cant_attach(self, trouble: str | None) -> None:
+        """Why the tab can't be attached to again yet, for `Trader.health()`."""
+        with self._changed:
+            if self._lost is not None:
+                self._lost = replace(self._lost, trouble=trouble)
+
+    def attached(self) -> None:
+        with self._changed:
+            if self._lost is None:
+                return  # the first tab
+            self._lost, self._offered, self.tab_lost = None, False, False
+            self._attached_at = self._clock()
+            self._changed.notify_all()
+        self._on_change()
+
+    def _lose(self, why: str) -> None:
+        """Keep what is known of the account, and drop all that belonged to the tab."""
+        with self._changed:
+            now = self._clock()
+            self._lost = LostTab(now, why) if self._lost is None else replace(self._lost, trouble=why)
+            self.tab_lost = self._new_tab = True
+            self._down_at = now if self._down_at is None else self._down_at
+            self._private = self._back = self._listed = self._resting_count = None
+            self._differed = self._pending = None
+            self._book_at = self._chrome_wall_s = None  # a price from before is never fresh
+            self._offered = False
+            self._downloads.forget()
+            for reload in self._reloads:
+                reload.forget()
+            self._changed.notify_all()
+        self._channels_changed(self._channels.reset())
+        self._on_change()
+
     def ended(self, why: str) -> None:
-        """Only a tab that detached, crashed or is no longer listed is lost: when just this reader's
-        own connection drops, the page may still take clicks."""
+        """With `reattach` any end but a stop is waited out. Without, only a tab that detached,
+        crashed or is no longer listed is lost: when just this reader's own connection drops, the
+        page may still take clicks."""
+        if self._reattach and self.broken is None and why != STOPPED:
+            self._lose(why)
+            return
         self.tab_lost = why in DETACHED or (why not in (STOPPED, LEFT_VEST) and not still_listed(self.target))
         self._break(f"lost the tab ({why})")
 
@@ -288,20 +392,31 @@ class LiveFeed(TabReader):
 
     @property
     def pending(self) -> Verdict | None:
-        """Positions a reconnect would close or take in, held until the trader confirms the page still
-        shows its account (`account_confirmed`, `account_refused`). Takes no lock."""
+        """What a reconnect found, held until the trader confirms the page shows its account
+        (`account_confirmed`, `account_refused`): positions to close or take in, or on a new tab the
+        first look, whatever it says, since it may have opened on another account. Takes no lock."""
         return self._pending
 
     def account_confirmed(self, verdict: Verdict) -> None:
         with self._changed:
             if verdict is not self._pending or self.broken is not None:
                 return  # a newer try, or too late
-            self._carry_on(verdict)
+            first_look, self._new_tab = self._new_tab, False
+            if first_look and not verdict.same:  # believed once the next reloads show it too
+                self._differed, self._pending = verdict, None
+            else:
+                self._carry_on(verdict)
             self._changed.notify_all()
+        self._check()  # the next reloads may have come while the trader looked
         self._on_change()
 
     def account_refused(self, why: str) -> None:
-        self._break(why)
+        """The page shows another account. With `reattach` the tab is let go until it shows the right one."""
+        if self._reattach:
+            self._pending = None
+            self.let_go(why)
+        else:
+            self._break(why)
 
     @property
     def reconnecting(self) -> bool:
@@ -311,7 +426,9 @@ class LiveFeed(TabReader):
 
     def _give_up_if_long(self) -> None:
         down_at = self._down_at
-        if down_at is not None and self.broken is None and self._clock() - down_at > RECONNECT_S:
+        if down_at is None or self.broken is not None:
+            return
+        if self._clock() - max(down_at, self._attached_at) > RECONNECT_S:
             self._break(f"the page didn't get its account socket back within {RECONNECT_S / 60:.0f} min")
 
     def _reload_under(self, url: str, path: str) -> str | None:
@@ -351,10 +468,12 @@ class LiveFeed(TabReader):
                 return
             self._listed, self._resting_count = None, None
             verdict = check(self.state, listed, resting)
-            if not verdict.same and (self._differed is None or verdict.key() != self._differed.key()):
+            if self._new_tab:
+                self._pending = verdict
+            elif not verdict.same and (self._differed is None or verdict.key() != self._differed.key()):
                 self._differed = verdict
                 return
-            if verdict.wrong:
+            elif verdict.wrong:
                 wrong = verdict.wrong
             elif verdict.same:
                 self._carry_on(verdict)
@@ -413,6 +532,8 @@ class LiveFeed(TabReader):
         try:
             if channel == CHANNEL:
                 update = parse_account(msg)
+                if self._new_tab and update.account_id != self.state.account_id:
+                    return  # maybe another account's page: until the trader has looked, only the known account counts
                 with self._changed:
                     events = reported(self.state, update)
                     self.state.apply(update)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -101,6 +102,20 @@ def connect_session(ws_url: str) -> CdpSession:
     return _WsCdpSession(ws, ws_mod.WebSocketTimeoutException)
 
 
+def reload_tab(target: Target) -> None:
+    """Load the tab's page again, which brings back one that crashed. Waits for Chrome to take the command."""
+    session = connect_session(target.ws_url)
+    try:
+        asked, until = session.send("Page.reload"), time.monotonic() + 5
+        while time.monotonic() < until:
+            message = session.recv()
+            if message is not None and message.get("id") == asked:
+                return
+        raise TimeoutError("Chrome didn't answer the reload")
+    finally:
+        session.close()
+
+
 def child(d: dict[str, object], key: str) -> dict[str, object]:
     """The object under `key`, or an empty one."""
     value = d.get(key)
@@ -152,10 +167,15 @@ class TabReader(threading.Thread):
         self.target = target
         self._connect = connect
         self._stopping = threading.Event()
+        self._letting_go: str | None = None
         self.session: CdpSession | None = None  # once attached; send on it from this thread only
 
     def stop(self) -> None:
         self._stopping.set()
+
+    def let_go(self, why: str) -> None:
+        """Drop this link to the tab, from any thread: it ends with `why`."""
+        self._letting_go = why
 
     def attached(self) -> None: ...
 
@@ -168,6 +188,7 @@ class TabReader(threading.Thread):
 
     def run(self) -> None:
         why = STOPPED
+        self._letting_go = None
         try:
             session = self._connect(self.target.ws_url)
         except Exception as e:
@@ -179,6 +200,9 @@ class TabReader(threading.Thread):
                 session.send(command)
             self.attached()
             while not self._stopping.is_set():
+                if self._letting_go is not None:
+                    why = self._letting_go
+                    break
                 message = session.recv()
                 if message is None:
                     self.idle(session)

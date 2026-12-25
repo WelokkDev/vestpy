@@ -952,8 +952,10 @@ def test_nothing_touches_the_page_once_playwright_has_stopped(monkeypatch: pytes
                 late.append("show_trades after Playwright stopped")
             return False  # the tab shows, but no trade has come: the keeper keeps looking
 
-    def fake_playwright(_port: int, _url: str, cleanup: ExitStack) -> Form:
+    def fake_playwright(_port: int, cleanup: ExitStack) -> None:
         cleanup.callback(stopped.set)
+
+    def fake_form(_link: object, _url: str) -> Form:
         return Form()
 
     def one_tab(_port: int) -> list[Target]:
@@ -964,7 +966,8 @@ def test_nothing_touches_the_page_once_playwright_has_stopped(monkeypatch: pytes
     watch_module = importlib.import_module("vestpy.prices.watch")
     monkeypatch.setattr(watch_module, "list_targets", one_tab)
     monkeypatch.setattr(watch_module, "look_up", listed_nq)
-    monkeypatch.setattr(watch_module, "open_form", fake_playwright)
+    monkeypatch.setattr(watch_module, "PageLink", fake_playwright)
+    monkeypatch.setattr(watch_module, "open_form", fake_form)
     monkeypatch.setattr(watch_module, "TradesTab", functools.partial(TradesTab, every_s=0))  # a look every step
     monkeypatch.setattr(LiveFeed, "start", attach_nothing)
     events: list[Event] = []

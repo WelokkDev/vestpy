@@ -18,8 +18,11 @@ from vestpy.trade import Limits, Refused, Rejected, connect
 limits = Limits(account="Account 02 Instant", max_size=D("0.0001"), max_loss=D("0.50"), max_leverage=10)
 inbox = queue.Queue()
 
+def over(trader):  # a lost tab isn't the end: vestpy carries on once it's back
+    return any(r.state == "broken" and r.code != "tab_gone" for r in trader.health().reasons)
+
 with connect(limits, prices="1m", on_event=inbox.put) as trader:  # a dry run; live=True really sends
-    while trader.health().state != "broken":
+    while not over(trader):
         try:
             event = inbox.get(timeout=1)
         except queue.Empty:
@@ -85,9 +88,9 @@ Start Vest Chrome and open the market's trade page, as in the
 3. **Live.** Add `--live`. Start with the smallest size the market allows, on an account you
    can afford to lose, and keep an eye on it.
 
-Ctrl+C cancels a waiting entry and closes an open trade. If vestpy halts or the page goes
-away, the bot stops without closing anything: an open trade stays on Vest with its stop and
-target.
+Ctrl+C cancels a waiting entry and closes an open trade. If vestpy halts, the bot stops
+without closing anything: an open trade stays on Vest with its stop and target. If the tab
+closes, the bot waits for it and carries on once the trade page is open again.
 
 The signal is only there to exercise the order path. Each finished bar arms a buy stop one
 tick above its high, with the stop loss one tick below its low and the target `--rr` times

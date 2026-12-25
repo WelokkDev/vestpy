@@ -15,7 +15,7 @@ from vestpy.trade.feed import LiveFeed
 from vestpy.trade.form import OrderForm
 from vestpy.trade.health import Health, Reason, assess
 from vestpy.trade.health_watch import HealthWatch
-from vestpy.trade.page import find_tab, look_up, open_form
+from vestpy.trade.page import PageLink, find_tab, look_up, open_form
 from vestpy.trade.page_thread import PageThread
 from vestpy.trade.rules import Refused
 from vestpy.trade.tab_hold import trader_on
@@ -93,7 +93,7 @@ def watch(
         if page_thread is not None:
             page_thread.start()
             try:
-                form = page_thread.run(lambda: open_form(port, target.url, cleanup), doing="attaching Playwright")
+                form = page_thread.run(lambda: open_form(PageLink(port, cleanup), target.url), doing="attaching Playwright")
             except ImportError:
                 emit(Note("prices: Playwright isn't installed (uv sync --extra trade): keep the page's Trades tab showing yourself"))
             except Exception as e:  # prices don't need Playwright

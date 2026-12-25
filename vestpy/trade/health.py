@@ -3,13 +3,15 @@
 Three states, by who has to act:
 
 - ready: nothing is in the way.
-- waiting: it should clear by itself. No bid/ask yet, or one older than BOOK_MAX_AGE_S; the
+- waiting: it should clear by itself. The tab gone for up to TAB_BACK_S while vestpy finds it
+  again; no bid/ask yet, or one older than BOOK_MAX_AGE_S; the
   account socket not open yet, silent for over QUIET_AFTER_S, or being reconnected by the page
   for up to RECONNECT_S (all in `vestpy.trade.feed`);
   or the page's thread on one call for twice as long as the slowest normal call can take
   (SLOWEST_CALL_WAITS in `vestpy.trade.trader`: an entry Vest is slow to confirm, then its undo).
-- broken: it needs you. The feed broke (the tab went, the page didn't reconnect in time, the
-  account didn't match after it did, or a message it can't read), the page dropped the bid/ask (it left the trade
+- broken: it needs you. The tab still gone after TAB_BACK_S (this one clears if the tab comes
+  back), the feed broke (the page didn't reconnect in time, the account didn't match after it
+  did, or a message it can't read), the page dropped the bid/ask (it left the trade
   page), the page's thread stopped (nothing is watched or clicked any more), the trader
   halted, or it has left.
 
@@ -37,12 +39,14 @@ from vestpy.trade.rules import Ticket
 
 State = Literal["ready", "waiting", "broken"]
 Code = Literal[
+    "tab_lost",  # waiting: the tab closed, crashed or left Vest, and vestpy is finding it again
     "no_account",  # waiting: the account socket hasn't opened yet
     "account_quiet",  # waiting: it has said nothing for over QUIET_AFTER_S
     "reconnecting",  # waiting: the page lost its account socket, or is checking the account after getting it back
     "no_book",  # waiting: no bid/ask yet
     "book_stale",  # waiting: the bid/ask is older than BOOK_MAX_AGE_S
     "page_busy",  # waiting: the page's thread has been on one call for longer than a normal call takes
+    "tab_gone",  # broken: the tab is still gone after TAB_BACK_S; vestpy carries on if it comes back
     "feed_broken",  # broken: the feed can't be trusted again
     "book_off",  # broken: the page unsubscribed the bid/ask, as it does when it leaves the trade page
     "page_stopped",  # broken: the page's thread isn't running, so nothing is watched or clicked
@@ -59,7 +63,7 @@ Code = Literal[
 ]
 
 BROKEN: frozenset[Code] = frozenset(
-    {"feed_broken", "book_off", "page_stopped", "halted", "left", "chart_interval", "prices_broken", "chart_broken"}
+    {"tab_gone", "feed_broken", "book_off", "page_stopped", "halted", "left", "chart_interval", "prices_broken", "chart_broken"}
 )
 
 

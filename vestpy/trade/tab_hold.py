@@ -1,5 +1,6 @@
 """A trader's hold on its tab, so that nothing else in vestpy refreshes it: a refresh closes
-the account socket, and the trader can't carry on after that.
+the account socket, and can land in the middle of the trader's click. It covers the market's
+tab, so it still holds when the trader moves to a reopened one.
 
 The hold is a lock on a file in the data folder (`vestpy.paths`), taken by the trader's own
 process, so the OS drops it when that process ends. Only processes that use the same data

@@ -6,6 +6,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from contextlib import ExitStack
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from vestpy.cdp import DEBUG_HOST, ORIGIN, CdpSession, TabReader, Target, connect_session, on_vest
@@ -15,17 +16,24 @@ from vestpy.markets import Market, from_list
 from vestpy.trade.form import OrderForm
 from vestpy.trade.rules import Refused
 
+if TYPE_CHECKING:
+    from playwright.sync_api import Browser, Page, Playwright
+
 MARKET_LIST = "/v3/exchangeInfo"
 LIST_WAIT_S = 15.0
 
 
-def find_tab(targets: list[Target], name: str) -> Target:
-    """The one tab on the trade page of the market the page shows as `name`. Two would be
-    ambiguous, so it refuses."""
+def tabs_on(targets: list[Target], name: str) -> list[Target]:
+    """The tabs on the trade page of the market the page shows as `name`."""
     page = f"/trade/{name}"
-    found = [t for t in targets if on_vest(t.url) and urlsplit(t.url).path.rstrip("/") == page]
+    return [t for t in targets if on_vest(t.url) and urlsplit(t.url).path.rstrip("/") == page]
+
+
+def find_tab(targets: list[Target], name: str) -> Target:
+    """The one tab on that market's trade page. Two would be ambiguous, so it refuses."""
+    found = tabs_on(targets, name)
     if len(found) != 1:
-        raise Refused(f"expected one tab on {ORIGIN}{page}, found {len(found)}")
+        raise Refused(f"expected one tab on {ORIGIN}/trade/{name}, found {len(found)}")
     return found[0]
 
 
@@ -86,14 +94,35 @@ def look_up(
     return market
 
 
-def open_form(port: int, url: str, cleanup: ExitStack) -> OrderForm:
-    """Start Playwright on the page's thread and find the tab: it may only be used from there."""
-    from playwright.sync_api import sync_playwright
+class PageLink:
+    """Playwright's connection to Chrome, made again for each tab: a connection is lost with its
+    Chrome, but Playwright itself can start only once on a thread. Page's thread only."""
 
-    playwright = sync_playwright().start()
-    cleanup.callback(playwright.stop)
-    browser = playwright.chromium.connect_over_cdp(f"http://{DEBUG_HOST}:{port}", no_defaults=True, is_local=True, timeout=10_000)
-    pages = [page for context in browser.contexts for page in context.pages if page.url == url]
-    if len(pages) != 1:
-        raise Refused(f"expected one page on that tab, found {len(pages)}")
-    return OrderForm(pages[0])
+    def __init__(self, port: int, cleanup: ExitStack) -> None:
+        self._port = port
+        self._cleanup = cleanup
+        self._playwright: Playwright | None = None
+        self._browser: Browser | None = None
+
+    def page(self, url: str) -> Page:
+        """The one page on `url`."""
+        if self._playwright is None:
+            from playwright.sync_api import sync_playwright
+
+            self._playwright = sync_playwright().start()
+            self._cleanup.callback(self._playwright.stop)
+        old, self._browser = self._browser, None
+        if old is not None and old.is_connected():
+            old.close()  # drops the connection only: Chrome and its tabs stay
+        self._browser = self._playwright.chromium.connect_over_cdp(
+            f"http://{DEBUG_HOST}:{self._port}", no_defaults=True, is_local=True, timeout=10_000
+        )
+        pages = [page for context in self._browser.contexts for page in context.pages if page.url == url]
+        if len(pages) != 1:
+            raise Refused(f"expected one page on that tab, found {len(pages)}")
+        return pages[0]
+
+
+def open_form(link: PageLink, url: str) -> OrderForm:
+    """The order form of the tab on `url`, on the page's thread."""
+    return OrderForm(link.page(url))

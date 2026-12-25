@@ -12,9 +12,10 @@ from vestpy.trade.events import Connected, Emitter, Event, Note, PageStep
 from vestpy.trade.feed import LiveFeed
 from vestpy.trade.form import OrderForm
 from vestpy.trade.health_watch import HealthWatch
-from vestpy.trade.page import find_tab, look_up, open_form
+from vestpy.trade.page import PageLink, find_tab, look_up, open_form
 from vestpy.trade.page_thread import PageThread
 from vestpy.trade.rules import Limits, Refused
+from vestpy.trade.tab_finder import TabFinder
 from vestpy.trade.tab_hold import TabHold
 from vestpy.trade.trader import Trader
 
@@ -99,6 +100,10 @@ def connect(
     includes HealthChanged, from a watch on `trader.health()`: see `vestpy.trade.health_watch`.
     Leaving drops a stop entry that is still waiting, and closes nothing.
 
+    If the tab closes, crashes or leaves Vest, or Chrome restarts, the trader waits for the
+    market's tab, opening it if nobody has (`vestpy.trade.tab_finder`), then checks the account as
+    after any reconnect. Until then every call that needs the page is refused.
+
     While connected it keeps the computer from idle-sleeping on macOS or Windows
     (`vestpy.awake`), and `Connected` says whether it could.
 
@@ -129,13 +134,14 @@ def connect(
         if timing:
             page_thread.on_step = lambda doing, queued, started, ended: emit(PageStep(doing, queued, started, ended))
         stream = None if chosen is None else PriceStream(chosen, traded, emit, refreshes=chosen.kind == "chart", chart=extra)
-        feed = LiveFeed(target, traded, emit=emit, on_change=page_thread.wake, prices=stream)
+        feed = LiveFeed(target, traded, emit=emit, on_change=page_thread.wake, prices=stream, reattach=True)
         cleanup = ExitStack()
         awake = KeepAwake(lambda words: emit(Note(words)))
         page_thread.start()
         try:
             awake.start()
-            form = page_thread.run(lambda: open_form(port, target.url, cleanup))
+            link = PageLink(port, cleanup)
+            form = page_thread.run(lambda: open_form(link, target.url))
             feed.start()
             if feed.wait_for(lambda: feed.problem() is None or None, READY_S) is None:
                 raise Refused(f"the page isn't ready: {feed.problem()}")
@@ -161,6 +167,8 @@ def connect(
                 )
                 page_thread.idle = _then(page_thread.idle, refresher.keep)
                 page_thread.idle_doing = "the working entry, or refreshing the tab for missed candles"
+            finder = TabFinder(feed, form, link, emit, port=port, market=market, account=limits.account)
+            page_thread.idle = _then(page_thread.idle, finder.keep)
             emit(Connected(page_thread.run(form.account), live, awake.holding))
             watch = HealthWatch(trader.health, emit)
             watch.start()

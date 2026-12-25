@@ -97,10 +97,14 @@ def _page_errors(doing: str) -> Generator[None]:
 
 class OrderForm:
     def __init__(self, page: Page, *, patience_ms: int = 1500, settle_ms: int = 200) -> None:
-        self._page = page
         self._patience_ms = patience_ms
         self._settle_ms = settle_ms
-        page.set_default_timeout(patience_ms)
+        self.use(page)
+
+    def use(self, page: Page) -> None:
+        """Drive this page from now on: the tab was opened again."""
+        self._page = page
+        page.set_default_timeout(self._patience_ms)
 
     # Finding and waiting
 
@@ -162,10 +166,12 @@ class OrderForm:
         self.wait_loaded()
 
     def wait_loaded(self, timeout_ms: int = 20_000) -> None:
-        """Wait until the account's figures are in: until then the page can look flat."""
-        shown = self._page.get_by_test_id("trading-power")
+        """Wait until the account's figures are in: until then the page can look flat. A position can use
+        all the trading power, so money in positions counts too."""
+        power = self._page.get_by_test_id("trading-power")
+        held = self._page.locator("p").filter(has_text=re.compile(r"^\s*In Positions\s*:")).filter(visible=True)
         for _ in range(timeout_ms // 250):
-            if shown.count() == 1 and re.search(r"\$(?!0(?:\.0+)?$)\d", shown.inner_text().strip()):
+            if any(f.count() == 1 and re.search(r"\$(?!0(?:\.0+)?$)\d", f.inner_text().strip()) for f in (power, held)):
                 self._page.wait_for_timeout(1000)
                 return
             self._page.wait_for_timeout(250)

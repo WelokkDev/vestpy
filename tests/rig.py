@@ -22,7 +22,7 @@ from vestpy.prices.stream import PriceStream, setting
 from vestpy.trade import Entry, Limits, Trader
 from vestpy.trade.events import Emitter, Event
 from vestpy.trade.feed import LiveFeed
-from vestpy.trade.form import Fields, OrderForm
+from vestpy.trade.form import Fields, FormError, OrderForm
 from vestpy.trade.page_thread import PageThread
 
 D = Decimal
@@ -119,6 +119,14 @@ class FakeForm(OrderForm):
         self.close_error: Exception | None = None
         self.after_close: Callable[[], None] = lambda: None
         self.on_reload: Callable[[], None] = lambda: None
+        self.loaded = True
+
+    def use(self, page: object) -> None:
+        self.did.append(f"use {page}")
+
+    def wait_loaded(self, timeout_ms: int = 20_000) -> None:
+        if not self.loaded:
+            raise FormError("the page never showed the account's trading power")
 
     def say(self, messages: list[dict[str, Any]]) -> None:
         for i, m in enumerate(messages):  # arrives on the feed's thread, shortly after the click
@@ -228,6 +236,7 @@ class Rig:
         listener: Callable[[Event], None] | None = None,
         prices: str | None = None,
         timing: bool = False,
+        reattach: bool = False,
     ) -> None:
         RIGS.append(self)
         self.now = 1000.0
@@ -237,7 +246,8 @@ class Rig:
         self.events: list[Event] = []
         self.emit = emit = Emitter(listener or self.events.append)
         self.stream = None if prices is None else PriceStream(setting(prices), NQ, emit, clock=lambda: self.now)
-        self.feed = LiveFeed(TAB, NQ, clock=lambda: self.now, emit=emit, on_change=self.page.wake, prices=self.stream)
+        self.feed = LiveFeed(TAB, NQ, clock=lambda: self.now, emit=emit, on_change=self.page.wake, prices=self.stream,
+                             reattach=reattach)
         self.feed.received({"method": "Network.webSocketCreated",
                           "params": {"requestId": PRIVATE, "url": "wss://ws.hz.vestmarkets.com/ws/private"}})
         hear(self.feed, book_msg(), "53.1")

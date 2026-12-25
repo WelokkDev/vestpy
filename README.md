@@ -161,8 +161,19 @@ takes.
   price past the trigger drops it, never sent late (`Passed`), and one short of it
   keeps it armed (`StillArmed`). A trigger crossed and crossed back while the page was
   disconnected can't be seen.
+- If the tab closes or crashes, or Chrome restarts, nothing is watched or clicked
+  until there is a tab again; stops and targets already on Vest stay there. Reopen
+  the market's page yourself, or vestpy opens it, or reloads a crashed one, once Chrome
+  has been running without it for 10 s. Once the page shows the trader's account, vestpy
+  refreshes it, checks positions against what Vest lists (`Resynced`) and carries on. If
+  the page is on another account, also after that refresh, vestpy waits until you switch
+  it back. Health is `waiting` for the first minute (`tab_lost`), then `broken`
+  (`tab_gone`) until the tab is back. An armed stop entry waits as above, however long
+  that takes; to give up on it sooner, call `drop`, which works without a tab (`flatten`
+  drops it too, and refuses the rest). A limit resting on Vest halts the trader, since
+  its fill would go unseen. `watch` doesn't look for a lost tab.
 - A computer that sleeps drops the page's connections: nothing is watched or
-  clicked until it wakes, and the trader can't carry on after. So on macOS and
+  clicked until it wakes. So on macOS and
   Windows `connect()` keeps it from idle-sleeping, as `caffeinate -i` does on a
   Mac (the display may still turn off). Closing the lid still sleeps a Mac: keep
   it open, and plugged in. A Windows laptop sleeps on a closed lid too, unless

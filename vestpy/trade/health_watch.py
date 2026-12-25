@@ -3,7 +3,8 @@
 `HealthWatch` looks every WATCH_EVERY_S, on its own thread, and emits HealthChanged when
 the state or its reasons change (the price stream's too), never because a number grew. It
 tells a waiting reason only once it has lasted WAITING_HOLD_S, since in a quiet market the
-price can sit still for a few seconds; a broken reason, or one clearing, it tells at once.
+price can sit still for a few seconds; a broken reason, or one clearing, it tells at once. When one wait
+gives way to another it tells the new one at once, since "ready" would be wrong.
 `health()` itself holds nothing back.
 """
 
@@ -79,6 +80,8 @@ class HealthWatch:
         if health.state != "waiting":
             return replace(health, prices=prices)
         lasted = tuple(r for r in health.reasons if held(r))
+        if not lasted and self._told is not None and self._told[0] != "ready":
+            lasted = health.reasons
         return replace(health, state="waiting" if lasted else "ready", reasons=lasted, prices=prices)
 
     def start(self) -> None:

@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from bracket_bot import BreakoutBot, levels
+from bracket_bot import BreakoutBot, _broken, levels  # pyright: ignore[reportPrivateUsage]
 from rig import (
     CLOSED,
     FILLED,
@@ -28,6 +28,7 @@ from vest_broker import Bracket, BrokerEvent, VestBroker
 
 from vestpy.prices import Bar
 from vestpy.session import now_ms
+from vestpy.trade.feed import RECONNECT_S, TAB_BACK_S
 
 D = Decimal
 SIZE = D("0.0001")
@@ -293,6 +294,17 @@ def test_the_bot_does_not_act_on_a_bar_that_came_late() -> None:
     bot = BreakoutBot(broker, tick=D("0.25"), size=SIZE, rr=D(2), max_trades=1)
     bot.on_bar(bar("27219.75", "27210", age_ms=60_000))
     assert bot.active is None and drained(broker, 1, 0.2) == [] and r.form.did == []
+
+
+def test_the_bot_waits_out_a_lost_tab_and_ends_on_a_broken_feed() -> None:
+    r = Rig(reattach=True)
+    r.feed.ended("Inspector.detached")
+    r.now += TAB_BACK_S + 1
+    assert r.trader.health().codes == ("tab_gone",) and _broken(r.trader) is None
+    r.feed.attached()
+    r.now += RECONNECT_S + 1
+    socket(r, "9.1", opened=False)
+    assert "didn't get its account socket back" in (_broken(r.trader) or "")
 
 
 def test_without_a_broker_the_bot_only_says_what_it_would_do(capsys: pytest.CaptureFixture[str]) -> None:

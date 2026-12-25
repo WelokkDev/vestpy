@@ -226,6 +226,22 @@ def test_each_waiting_reason_is_held_on_its_own() -> None:
     ]
 
 
+def test_one_wait_giving_way_to_another_is_never_told_as_ready() -> None:
+    r = Rig(reattach=True)
+    watch = _watch(r)
+    watch.check()
+    r.feed.ended("Inspector.detached")
+    watch.check()
+    r.now += 6
+    watch.check()
+    r.feed.attached()  # found again: now its account is to be checked
+    watch.check()
+    watch.check()
+    assert r.trader.health().codes[0] == "reconnecting"
+    assert [t.split(" (")[0] for t in _told(r)] == ["health: ready", "health: waiting", "health: waiting"]
+    assert "waiting for it to reconnect" in _told(r)[-1]
+
+
 def test_broken_is_told_at_once_even_while_a_wait_is_held() -> None:
     r = Rig()
     watch = _watch(r)

@@ -69,6 +69,8 @@ from vestpy.trade.rules import (
 # entry's order, its fill and its stop, then, when Vest is slow to confirm, to cancel, to close
 # and to see no exit left. Health calls a page call stuck at twice that.
 SLOWEST_CALL_WAITS = 6
+CONFIRM_MS = 2_000  # how long one look at a new tab waits for its figures
+FEED_HEARS_S = 0.5  # a tab that goes fails the page's call first, and the feed hears of it a moment later
 
 
 class Rejected(Exception):
@@ -85,7 +87,7 @@ def _not_from_listener() -> None:
 
 
 # Work no page is needed for: everything else is refused once the tab is lost, before it can queue
-# behind a page call that may never return.
+# behind a page call that may never return. `flatten` still drops a waiting stop entry first.
 _WITHOUT_THE_TAB = frozenset({"leave", "drop"})
 
 
@@ -93,7 +95,8 @@ def _on_page[**P, R](method: Callable[Concatenate[Trader, P], R]) -> Callable[Co
     @functools.wraps(method)
     def on_page(self: Trader, *args: P.args, **kwargs: P.kwargs) -> R:
         _not_from_listener()
-        if method.__name__ not in _WITHOUT_THE_TAB:
+        drops = method.__name__ == "flatten" and self._waiting() is not None  # pyright: ignore[reportPrivateUsage]
+        if method.__name__ not in _WITHOUT_THE_TAB and not drops:
             self._refuse_if_tab_lost(method.__name__)  # pyright: ignore[reportPrivateUsage]
         queued = now_ms()
         return self.page_thread.run(
@@ -149,6 +152,11 @@ class Trader:
         """The armed stop entry or resting limit, if any. Takes no lock."""
         return self._working
 
+    def _waiting(self) -> Ticket | None:
+        """The stop entry waiting for its trigger, if any. Takes no lock."""
+        working = self._working
+        return working if working is not None and working.order is None else None
+
     @property
     def instrument(self) -> Market:
         """The market it trades, as Vest's list gave it."""
@@ -186,6 +194,8 @@ class Trader:
             raise Refused("the caller stopped waiting, so nothing was sent")
 
     def _page_says(self) -> str:
+        if self._feed.tab_lost:
+            return "the tab is gone"
         try:
             return f"page says: {self._form.notices() or 'nothing'}"
         except Exception:
@@ -335,10 +345,11 @@ class Trader:
         dry run too. The ticket's worst loss assumes a fill at the trigger; it is checked
         again with the real price before the click.
 
-        If the page reconnects before then, the first fresh price once the account is checked
-        decides: past the trigger, the entry is dropped and `wait_filled` raises `Passed`; short
-        of it, it stays armed (`StillArmed`). A trigger crossed and crossed back while the page
-        was disconnected can't be seen.
+        If the page reconnects before then, or its tab closes and comes back, the first fresh
+        price once the account is checked decides: past the trigger, the entry is dropped and
+        `wait_filled` raises `Passed`; short of it, it stays armed (`StillArmed`). A trigger
+        crossed and crossed back while the page was disconnected can't be seen. However long the
+        tab is gone, the entry waits: `drop` works without a tab.
         """
         return self._arm(Entry(side, size, sl, tp, None, "FOK", trigger))
 
@@ -424,19 +435,23 @@ class Trader:
         A trigger reached meanwhile is fine: the entry is judged as sent, and fires next.
         """
         try:
-            self._form.fill(entry, self._trading.size_unit)
-            self._mark("form filled")
-            ticket = Ticket(entry, self._check_entry(entry, reached_ok=True), number)
-            self._check_form(entry)
-            self._mark("form checked")
+            return self._fill_in(entry, number)
         except Exception:
             self._clear_form()
             raise
+
+    def _fill_in(self, entry: Entry, number: int) -> Ticket:
+        self._form.fill(entry, self._trading.size_unit)
+        self._mark("form filled")
+        ticket = Ticket(entry, self._check_entry(entry, reached_ok=True), number)
+        self._check_form(entry)
+        self._mark("form checked")
         return ticket
 
     def _clear_form(self) -> None:
         """Empty the size box, so a filled form isn't left one click from an order."""
-        if self._feed.tab_lost:
+        if self._feed.tab_lost:  # its page may still be open, when only the link to it went
+            self._emit(Note("the tab is gone, so the order form wasn't cleared: if the page is still open, clear it there"))
             return
         try:
             self._form.clear()
@@ -635,8 +650,11 @@ class Trader:
                 pass
 
     def _confirm_account(self, pending: Verdict) -> None:
-        """A reconnect may close or take in positions only if the page still shows this trader's account."""
+        """A reconnect may close or take in positions only if the page still shows this trader's account,
+        and a new tab counts only once it shows the account's figures: until then it can look flat."""
         try:
+            if self._feed.new_tab:
+                self._form.wait_loaded(CONFIRM_MS)
             shown = self._form.account()
         except Exception:
             return  # unreadable for now: the next turn looks again
@@ -654,11 +672,10 @@ class Trader:
         book = self._feed.look(lambda: None if self._feed.problem() else self._feed.book)
         if book is None:
             return  # an old price never triggers, and none is fresh while the page reconnects
-        if self._feed.resyncs != self._reconnects_seen:
-            self._reconnects_seen = self._feed.resyncs
+        if (resyncs := self._feed.resyncs) != self._reconnects_seen:
             if (kept := self._after_reconnect(armed, book)) is None:
                 return
-            armed = kept
+            self._reconnects_seen, armed = resyncs, kept
         if not reached(armed.entry, book):
             return
         self._working = None
@@ -691,7 +708,8 @@ class Trader:
 
     def _after_reconnect(self, armed: Ticket, book: TopOfBook) -> Ticket | None:
         """Judge the armed entry on the first fresh price after a reconnect (see `stop`), filling
-        its form again if the page lost it."""
+        its form again if the page lost it. None if it was dropped, or if the price went quiet or the
+        tab went again meanwhile: then it stays armed, to be judged again on the next fresh price."""
         price = watched(armed.entry, book)
         if reached(armed.entry, book):
             why = f"the price passed its trigger while the page was disconnected: {price} now, trigger {armed.entry.trigger}"
@@ -701,8 +719,10 @@ class Trader:
             self._check_form(armed.entry)
         except Exception:
             try:
-                armed = self._fill(armed.entry, armed.number)
+                armed = self._fill_in(armed.entry, armed.number)
             except Exception as e:
+                if self._feed.wait_for(self._feed.problem, FEED_HEARS_S) is not None:
+                    return None
                 self._disarm(armed, f"its form couldn't be filled again after the reconnect ({type(e).__name__}: {e})")
                 return None
             self._working = armed
@@ -884,14 +904,15 @@ class Trader:
         return result
 
     def _refuse_if_tab_lost(self, doing: str) -> None:
-        """A page object whose tab is gone can't be trusted to fail fast."""
+        """A page object whose tab is gone can't be trusted to fail fast, and nothing it did could be confirmed."""
         if self._feed.tab_lost:
-            raise Refused(f"the tab is gone, so nothing was done; {doing} on the Vest page by hand")
+            again = "" if self._feed.broken is not None else ", or again once vestpy has the tab back"
+            raise Refused(f"the tab is gone, so nothing was done there; {doing} on the Vest page by hand{again}")
 
     def _refuse_if_reconnecting(self, doing: str) -> None:
         """Nothing done while the page reconnects could be confirmed."""
         if self._feed.reconnecting:
-            raise Refused(f"the page is reconnecting its account socket, so nothing was done; {doing} once it's back")
+            raise Refused(f"the page is reconnecting its account socket, so nothing was done there; {doing} once it's back")
 
     def _cancel_if_open(self, order_id: str) -> None:
         if not self._feed.look(lambda: self._feed.state.orders[order_id].ended):
@@ -918,11 +939,12 @@ class Trader:
 
     @_on_page
     def flatten(self) -> None:
-        """Drop a waiting stop entry, cancel every order we know of, close every position the page shows, then check."""
+        """Drop a waiting stop entry, cancel every order we know of, close every position the page shows, then check.
+        While the tab is gone or the page reconnects, the entry is dropped all the same and the rest is refused."""
+        if (waiting := self._waiting()) is not None:
+            self._disarm(waiting, "flattening")
         self._refuse_if_tab_lost("flatten")
         self._refuse_if_reconnecting("flatten")
-        if self._working is not None and self._working.order is None:
-            self._disarm(self._working, "flattening")
         for order in self._feed.look(self._feed.state.open_orders):
             self._attempt(lambda o=order: self.cancel(o.order_id))
         for position_id in self._form.position_ids():

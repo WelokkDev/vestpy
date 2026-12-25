@@ -873,6 +873,15 @@ def test_money_that_cannot_be_read_is_never_zero(show: Open, becomes: str) -> No
         vest.form.committed()
 
 
+def test_a_position_using_all_the_trading_power_still_counts_as_loaded(show: Open) -> None:
+    vest = show()
+    vest.js("document.querySelector('[data-testid=\"trading-power\"]').textContent = '$0.00'")
+    with pytest.raises(FormError, match="never showed"):  # nothing in yet, or nothing at all
+        vest.form.wait_loaded(500)
+    _bar(vest, "In Positions", "<p>In Positions: $499.32</p>")
+    vest.form.wait_loaded(500)
+
+
 def test_position_ids_come_from_the_page_and_must_match_its_count(show: Open) -> None:
     assert show().form.position_ids() == []
     vest = show(positions=[A, B])
